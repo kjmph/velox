@@ -779,7 +779,8 @@ MergeExchange::MergeExchange(
               driverCtx->queryConfig().shuffleCompressionKind()),
           mergeExchangeNode->serdeKind(),
           std::nullopt,
-          driverCtx->queryConfig().minShuffleCompressionPageSizeBytes())) {}
+          driverCtx->queryConfig().minShuffleCompressionPageSizeBytes())),
+      transportKind_(mergeExchangeNode->transportKind()) {}
 
 BlockingReason MergeExchange::addMergeSources(ContinueFuture* future) {
   if (operatorCtx_->driverCtx()->driverId != 0) {
@@ -837,7 +838,8 @@ BlockingReason MergeExchange::addMergeSources(ContinueFuture* future) {
                 operatorCtx_->task()->destination(),
                 maxQueuedBytesPerSource,
                 pool,
-                operatorCtx_->task()->queryCtx()->executor()));
+                operatorCtx_->task()->queryCtx()->executor(),
+                transportKind_));
       }
     }
     // TODO Delay this call until all input data has been processed.

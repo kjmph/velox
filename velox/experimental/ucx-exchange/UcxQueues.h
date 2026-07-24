@@ -482,6 +482,15 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // Completes unpublished readers with EOS; the caller invokes notifications
   // outside the locks. Pending queues never contain data.
   void clearPendingReadersLocked(std::vector<UcxDataAvailable>& notifications);
+  // Publishes one arbitrary page to a waiting destination, or retains it in
+  // the demand-driven shared pool. Logical row counts travel with each page.
+  void enqueueArbitraryOutputLocked(
+      std::shared_ptr<cudf::packed_columns> data,
+      vector_size_t numRows,
+      std::vector<UcxDataAvailable>& dataAvailableCbs);
+
+  void clearArbitraryBufferLocked(std::vector<ContinuePromise>& promises);
+
   /// Releases the extra retained reference used to backfill future broadcast
   /// destinations and wakes producers if it was their limiting retention.
   void clearBroadcastHistoryLocked(std::vector<ContinuePromise>& promises);
@@ -508,6 +517,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // these GPU buffers remain resident for late broadcast destinations.
   int64_t broadcastHistoryBytes_{0};
   int64_t broadcastHistoryPackedColumns_{0};
+
+  std::deque<std::pair<std::shared_ptr<cudf::packed_columns>, vector_size_t>>
+      arbitraryBuffer_;
+  size_t nextArbitraryLoadIndex_{0};
 
   /// If retained queued and in-flight bytes reach 'maxSize_', each producer is
   /// blocked after adding data.
@@ -561,6 +574,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // materialization. Zero means use the default derived from maxSize_.
   int64_t fullTransferRetainedLimit_{0};
   bool fullTransferCongested_{false};
+
+  // Set when terminate() has cancelled all outstanding reservations. Late
+  // cancellation cleanup becomes a no-op instead of looking like underflow.
+  bool terminated_{false};
 
   // Payloads still resident in destination queues.
   int64_t queuedBytes_{0};

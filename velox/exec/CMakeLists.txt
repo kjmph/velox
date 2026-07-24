@@ -52,6 +52,7 @@ velox_add_library(
   fixedpoint/PersistentState.cpp
   fixedpoint/StateHashJoin.cpp
   fixedpoint/StateSource.cpp
+  GroupedScalarFilter.cpp
   GroupId.cpp
   GroupingSet.cpp
   HashAggregation.cpp
@@ -169,6 +170,7 @@ velox_add_library(
   fixedpoint/PersistentState.h
   fixedpoint/StateHashJoin.h
   fixedpoint/StateSource.h
+  GroupedScalarFilter.h
   GroupId.h
   GroupingSet.h
   HashAggregation.h

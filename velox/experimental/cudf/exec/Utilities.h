@@ -22,6 +22,7 @@
 
 #include <cuda/memory_resource>
 #include <cuda/stream>
+#include <cuda_runtime_api.h>
 
 #include <memory>
 #include <span>
@@ -33,6 +34,9 @@ namespace facebook::velox::cudf_velox {
     std::vector<std::unique_ptr<cudf::table>> tables,
     cuda::stream_ref stream,
     cuda::mr::device_resource_ref mr);
+
+[[nodiscard]] std::unique_ptr<cudf::table> makeEmptyTable(
+    TypePtr const& inputType);
 
 /**
  * @brief Concatenates multiple CudfVectors into a single cudf::table.

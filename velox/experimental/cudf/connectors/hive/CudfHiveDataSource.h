@@ -36,6 +36,7 @@
 
 #include <cuda/memory_resource>
 
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <string>

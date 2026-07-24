@@ -24,6 +24,7 @@
 #include <cudf/contiguous_split.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
@@ -43,6 +44,14 @@
 using namespace facebook::velox;
 using namespace facebook::velox::cudf_velox;
 using namespace facebook::velox::test;
+
+namespace facebook::velox::cudf_velox {
+
+rmm::device_async_resource_ref get_output_mr() {
+  return cudf::get_current_device_resource_ref();
+}
+
+} // namespace facebook::velox::cudf_velox
 
 namespace {
 
@@ -209,6 +218,22 @@ std::unique_ptr<cudf::packed_table> makePackedTable(
   auto table = makeTable(stream, cudf::get_current_device_resource_ref());
   auto packedColumns = cudf::pack(
       table->view(), stream, cuda::mr::device_resource_ref{resource});
+  // CudfVector does not join producer streams. Synchronize the packing stream
+  // before handing the packed table to CudfVector.
+  stream.sync();
+  auto tableView = cudf::unpack(packedColumns);
+  return std::make_unique<cudf::packed_table>(
+      cudf::packed_table{tableView, std::move(packedColumns)});
+}
+
+std::unique_ptr<cudf::packed_table> makePackedTable(
+    cuda::stream_ref stream,
+    RecordingAsyncDeviceResource& resource) {
+  auto table = makeTable(stream, cudf::get_current_device_resource_ref());
+  auto packedColumns = cudf::pack(
+      table->view(),
+      stream,
+      rmm::to_device_async_resource_ref_checked(&resource));
   // CudfVector does not join producer streams. Synchronize the packing stream
   // before handing the packed table to CudfVector.
   stream.sync();
@@ -493,11 +518,8 @@ TEST_F(CudfVectorTest, releaseCallbackFollowsLogicalStreamDeallocation) {
         targetStream.view(),
         [&](std::exception_ptr error) {
           EXPECT_FALSE(error);
-          EXPECT_FALSE(resource.deallocationStreams().empty());
-          if (!resource.deallocationStreams().empty()) {
-            EXPECT_EQ(
-                resource.deallocationStreams().back(), targetStream.value());
-          }
+          EXPECT_GT(resource.deallocationCount(), 0);
+          EXPECT_EQ(resource.lastDeallocationStream(), targetStream.value());
           ++callbackCount;
         });
   }
@@ -557,11 +579,8 @@ TEST_F(CudfVectorTest, packedStorageReturnsReceiveCreditsOnce) {
         [&](std::exception_ptr error) {
           EXPECT_FALSE(error);
           ++callbacks;
-          EXPECT_FALSE(resource.deallocationStreams().empty());
-          if (!resource.deallocationStreams().empty()) {
-            EXPECT_EQ(
-                resource.deallocationStreams().back(), targetStream.value());
-          }
+          EXPECT_GT(resource.deallocationCount(), 0);
+          EXPECT_EQ(resource.lastDeallocationStream(), targetStream.value());
           EXPECT_EQ(cudaStreamQuery(targetStream.value()), cudaSuccess);
         });
     resource.reset();

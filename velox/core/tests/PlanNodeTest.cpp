@@ -531,6 +531,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
         {},
         1, // numPartitions
         true, // replicateNullsAndAny
+        false, // replicateNulls
         nullptr, // partitionFunctionSpec
         rowType_,
         ShuffleOptions{.serdeKind = serdeKind},
@@ -550,6 +551,7 @@ TEST_F(PlanNodeTest, partitionedOutputNode) {
         {},
         10, // numPartitions
         true, // replicateNullsAndAny
+        false, // replicateNulls
         partitionFunctionSpec,
         rowType_,
         ShuffleOptions{.serdeKind = serdeKind},

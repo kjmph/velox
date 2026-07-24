@@ -2339,22 +2339,18 @@ CudfVectorPtr CudfGroupby::compactGroupbyStates(
         "CudfGroupby::computeFinalGroupbyIncrementally::beforeConcatenate",
         &allVectors.front());
   }
-  auto concatenatedTable =
-      cudf::concatenate(tablesToConcat, finalStream, tempMrs());
-  // Release before the re-aggregation so the copied-from state is not part of
-  // the peak. The free is stream-ordered on `finalStream`, the stream the
-  // concatenate ran on, so it cannot race the copy.
-  bufferedResult_.reset();
-  cudf::detail::join_streams(
-      std::vector<cuda::stream_ref>{finalStream}, inputTableStream);
-  // The concatenation owns a replacement for the retained result. Release
-  // the old table before aggregation allocates its working/output buffers.
-  // Its deallocation is ordered after concatenation on finalStream.
-  bufferedResult_.reset();
-  common::testutil::TestValue::adjust(
-      "CudfGroupby::computeFinalGroupbyIncrementally::beforeAggregate",
-      &bufferedResult_);
-  auto compactedOutput = doGroupByAggregation(
+  auto concatenatedTable = cudf::concatenate(tableViews, stream, tempMrs());
+  orderCudfVectorDeallocationsAfterStream(
+      std::span<const CudfVectorPtr>(allVectors.data(), allVectors.size()),
+      stream);
+  allVectors.clear();
+  if (hasExistingState) {
+    common::testutil::TestValue::adjust(
+        "CudfGroupby::computeFinalGroupbyIncrementally::beforeAggregate",
+        &bufferedResult_);
+  }
+
+  return doGroupByAggregation(
       concatenatedTable->view(),
       groupingKeyOutputChannels_,
       intermediateAggregators_,

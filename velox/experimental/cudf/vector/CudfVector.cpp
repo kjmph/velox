@@ -26,7 +26,9 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_stream.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <exception>
 
@@ -40,6 +42,30 @@ void rebindTable(std::unique_ptr<cudf::table>& table, cuda::stream_ref stream) {
     column = cudf::rebind_stream(std::move(*column), stream);
   }
   table = std::make_unique<cudf::table>(std::move(columns));
+}
+
+uint64_t estimateColumnSize(cudf::column_view column) {
+  uint64_t bytes = 0;
+  if (cudf::is_fixed_width(column.type())) {
+    bytes +=
+        static_cast<uint64_t>(column.size()) * cudf::size_of(column.type());
+  }
+  if (column.nullable()) {
+    bytes += cudf::bitmask_allocation_size_bytes(column.size());
+  }
+  for (auto child = column.child_begin(); child != column.child_end();
+       ++child) {
+    bytes += estimateColumnSize(*child);
+  }
+  return bytes;
+}
+
+uint64_t estimateTableSize(cudf::table_view table) {
+  uint64_t totalBytes = 0;
+  for (cudf::size_type i = 0; i < table.num_columns(); ++i) {
+    totalBytes += estimateColumnSize(table.column(i));
+  }
+  return totalBytes;
 }
 
 void logDefaultStreamIfNeeded(
@@ -82,6 +108,7 @@ CudfVector::CudfVector(
   rebindTable(tablePtr, stream_);
   flatSize_ = tablePtr->alloc_size();
   tabView_ = tablePtr->view();
+  flatSize_ = estimateTableSize(tabView_);
 }
 
 CudfVector::CudfVector(

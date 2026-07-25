@@ -352,8 +352,12 @@ void Communicator::run() {
                    .build();
   }
 
+  // UCXX progress runs on a dedicated thread below, while exchange state
+  // machines submit requests from this communicator thread. Delay request
+  // submission onto the progress thread so RequestTag::request(),
+  // publishRequest(), and process() cannot race a completion callback.
   worker_ = context_->workerBuilder()
-                .delayedSubmission(false)
+                .delayedSubmission(true)
                 .pythonFuture(false)
                 .build();
 

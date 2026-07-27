@@ -44,13 +44,26 @@ target_link_libraries(
   PRIVATE Folly::folly GTest::gtest GTest::gtest_main Threads::Threads ucx::ucs
 )
 
-add_executable(ucx_cpu_row_output_queue_test UcxCpuRowOutputQueueTest.cpp ../UcxCpuRowQueues.cpp)
+add_executable(
+  ucx_cpu_row_output_queue_test
+  UcxCpuRowOutputQueueTest.cpp
+  ../UcxCpuRowOutputQueueManager.cpp
+  ../UcxCpuRowPartitionedOutput.cpp
+  ../UcxCpuRowQueues.cpp
+)
 
 add_test(NAME ucx_cpu_row_output_queue_test COMMAND ucx_cpu_row_output_queue_test)
 
 target_link_libraries(
   ucx_cpu_row_output_queue_test
-  PRIVATE Folly::folly fmt::fmt GTest::gtest GTest::gtest_main Threads::Threads velox_exec
+  PRIVATE
+    Folly::folly
+    fmt::fmt
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads
+    velox_exec
+    velox_presto_serializer
 )
 
 if(VELOX_ENABLE_CUDF)

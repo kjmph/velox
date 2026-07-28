@@ -621,11 +621,11 @@ void Communicator::signalWorker() {
 
 bool Communicator::addToWorkQueue(std::shared_ptr<CommElement> comms) {
   if (!comms) {
-    return;
+    return false;
   }
   if (shutdownDraining_.load(std::memory_order_acquire) &&
       !comms->supportsCommunicatorShutdownDrain()) {
-    return;
+    return false;
   }
   if (!comms->markQueued()) {
     return true;

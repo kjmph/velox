@@ -316,24 +316,30 @@ void UcxCpuRowExchangeServer::postAbortReceive() {
 
   std::weak_ptr<UcxCpuRowExchangeServer> weak = weak_from_this();
   auto callbackOnce = std::make_shared<CpuRowCallbackOnce>();
-  abortRequest_ = endpointRef_->endpoint_->tagRecv(
-      abort.get(),
-      sizeof(*abort),
-      ucxx::Tag{abortTag},
-      ucxx::TagMaskFull,
-      false,
-      [weak, callbackOnce](ucs_status_t status, std::shared_ptr<void> arg) {
-        if (!callbackOnce->tryClaim()) {
-          return;
-        }
-        if (auto self = weak.lock()) {
-          self->enqueueStateEvent(
-              self, [raw = self.get(), status, arg = std::move(arg)]() mutable {
-                raw->onAbortRequest(status, std::move(arg));
-              });
-        }
-      },
-      abort);
+  abortRequest_ =
+      endpointRef_->endpoint_
+          ->tagRecvBuilder(
+              abort.get(),
+              sizeof(*abort),
+              ucxx::Tag{abortTag},
+              ucxx::TagMaskFull)
+          .pythonFuture(false)
+          .callbackFunction([weak, callbackOnce](
+                                ucs_status_t status,
+                                std::shared_ptr<void> arg) {
+            if (!callbackOnce->tryClaim()) {
+              return;
+            }
+            if (auto self = weak.lock()) {
+              self->enqueueStateEvent(
+                  self,
+                  [raw = self.get(), status, arg = std::move(arg)]() mutable {
+                    raw->onAbortRequest(status, std::move(arg));
+                  });
+            }
+          })
+          .callbackData(abort)
+          .build();
 }
 
 void UcxCpuRowExchangeServer::onAbortRequest(

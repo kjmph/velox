@@ -92,6 +92,10 @@ std::shared_ptr<facebook::velox::exec::Task> createExchangeTask(
 /// @param maxOutputBufferBytes The task's max_output_buffer_size. Left at the
 /// QueryConfig default when not given, as createSourceTask() does.
 /// @param extraConfig Further query config entries for the task
+/// @param outputTypeOverride Optional output type when the partitioned output
+/// projects a different layout, including ROW({}).
+/// @param partitionFunctionSpecOverride Optional partition function spec for
+/// scenarios such as round-robin output with no partition keys.
 /// @param replicateNullsAndAny Whether rows with a null partition key, plus one
 /// arbitrary row, must reach every destination
 /// @return Shared pointer to the created Task
@@ -104,7 +108,9 @@ std::shared_ptr<facebook::velox::exec::Task> createPartitionedOutputTask(
     std::optional<uint64_t> maxOutputBufferBytes = std::nullopt,
     const std::unordered_map<std::string, std::string>& extraConfig = {},
     bool replicateNullsAndAny = false,
-    core::PartitionFunctionSpecPtr partitionFunctionSpecOverride = nullptr);
+    facebook::velox::core::PartitionFunctionSpecPtr
+        partitionFunctionSpecOverride = nullptr,
+    facebook::velox::RowTypePtr outputTypeOverride = nullptr);
 
 /// @brief Helper function to create a CudfVector for testing.
 /// Uses makeTable when tableGenerator is null, or tableGenerator->makeTable()

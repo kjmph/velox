@@ -3855,12 +3855,18 @@ class HashJoinNode : public AbstractJoinNode {
       const override;
 
   bool canSpill(const QueryConfig& queryConfig) const override {
-    // Null-aware anti and left semi project joins with a filter require
-    // evaluating null-key probe rows against all build-side rows, which is not
-    // supported under spilling.
-    return !((isAntiJoin() || isLeftSemiProjectJoin()) && nullAware_ &&
-             filter() != nullptr) &&
-        queryConfig.joinSpillEnabled();
+    // NOTE: as for now, we don't allow spilling for null-aware anti-join with
+    // filter set. It requires to cross join the null-key probe rows with all
+    // the build-side rows for filter evaluation which is not supported under
+    // spilling. A filtered left semi project has the same requirement when
+    // either equality key can be null. Spill partitions a probe row only once,
+    // so it cannot evaluate the marker against null-key rows or all build rows
+    // held by other partitions.
+    const bool unsupportedNullAwareFilterSpill = nullAware_ && filter() &&
+        (isAntiJoin() ||
+         (isLeftSemiProjectJoin() &&
+          (!leftKeysNonNull_ || !rightKeysNonNull_)));
+    return !unsupportedNullAwareFilterSpill && queryConfig.joinSpillEnabled();
   }
 
   bool requiresSingleThread() const override {

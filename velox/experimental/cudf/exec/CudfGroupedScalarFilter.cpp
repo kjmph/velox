@@ -21,6 +21,8 @@
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 
+#include "velox/expression/ExprOptimizer.h"
+
 #include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
@@ -55,11 +57,12 @@ CudfGroupedScalarFilter::CudfGroupedScalarFilter(
 void CudfGroupedScalarFilter::initialize() {
   Operator::initialize();
 
-  std::vector<core::TypedExprPtr> exprs{planNode_->filter()};
-  auto exprSet = exec::makeExprSetFromFlag(
-      std::move(exprs), operatorCtx_->execCtx(), false);
-  filterEvaluator_ =
-      createCudfExpression(exprSet->exprs()[0], augmentedInputType_);
+  auto* const queryCtx = operatorCtx_->execCtx()->queryCtx();
+  filterEvaluator_ = createCudfExpression(
+      expression::optimize(planNode_->filter(), queryCtx, pool()),
+      augmentedInputType_,
+      pool(),
+      queryCtx->queryConfig());
 }
 
 void CudfGroupedScalarFilter::doAddInput(RowVectorPtr input) {
@@ -70,6 +73,11 @@ void CudfGroupedScalarFilter::doAddInput(RowVectorPtr input) {
 
 RowVectorPtr CudfGroupedScalarFilter::doGetOutput() {
   if (finished_ || !noMoreInput_) {
+    return nullptr;
+  }
+
+  if (inputs_.empty()) {
+    finished_ = true;
     return nullptr;
   }
 
@@ -94,7 +102,7 @@ RowVectorPtr CudfGroupedScalarFilter::doGetOutput() {
       stream,
       get_temp_mr());
 
-  auto scalarRows = cudf::apply_boolean_mask(
+  auto scalarRows = cudf::apply_retention_mask(
       tableView, scalarMask->view(), stream, get_temp_mr());
   if (scalarRows->num_rows() == 0) {
     finished_ = true;
@@ -117,7 +125,7 @@ RowVectorPtr CudfGroupedScalarFilter::doGetOutput() {
 
   auto filterColumn =
       filterEvaluator_->eval(augmentedViews, stream, get_temp_mr(), true);
-  auto filteredTable = cudf::apply_boolean_mask(
+  auto filteredTable = cudf::apply_retention_mask(
       tableView, asView(filterColumn), stream, get_output_mr());
 
   finished_ = true;

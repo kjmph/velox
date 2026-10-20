@@ -265,7 +265,10 @@ std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getDataWithQueue(
     std::string_view taskId,
     int destination,
     UcxManagedDataAvailableCallback notify) {
-  VELOX_CHECK_GE(destination, 0);
+  if (destination < 0) {
+    notify(nullptr, nullptr, /*numRows=*/0, {});
+    return nullptr;
+  }
   std::shared_ptr<UcxOutputQueue> outputQueue;
   bool taskRemoved = false;
   std::string taskIdStr{taskId};
@@ -513,20 +516,18 @@ bool UcxOutputQueueManager::updateNumDrivers(
 
 std::optional<double> UcxOutputQueueManager::getUtilization(
     const std::string& taskId) {
-  auto queue = getQueueIfExists(taskId);
-  if (queue == nullptr) {
-    return std::nullopt;
+  if (auto queue = getQueueIfExists(taskId); queue && queue->isInitialized()) {
+    return queue->getUtilization();
   }
-  return queue->getUtilization();
+  return std::nullopt;
 }
 
 std::optional<bool> UcxOutputQueueManager::isOverutilized(
     const std::string& taskId) {
-  auto queue = getQueueIfExists(taskId);
-  if (queue == nullptr) {
-    return std::nullopt;
+  if (auto queue = getQueueIfExists(taskId); queue && queue->isInitialized()) {
+    return queue->isOverutilized();
   }
-  return queue->isOverutilized();
+  return std::nullopt;
 }
 
 std::string UcxOutputQueueManager::toString(const std::string& taskId) {

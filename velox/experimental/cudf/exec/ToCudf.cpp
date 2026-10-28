@@ -464,7 +464,7 @@ void registerCudf() {
   initializeGpuCapabilities(contextDevice);
 
   const std::string mrMode = CudfConfig::getInstance().memoryResource;
-  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> base;
+  std::optional<cuda::mr::any_device_resource> base;
   // createMemoryResource() publishes an async pool handle so memory snapshots
   // can include reusable pool capacity. Declare the guard after its local
   // owner so failure clears the non-owning handle before destroying the pool.

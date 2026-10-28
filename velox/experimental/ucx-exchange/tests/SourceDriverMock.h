@@ -67,6 +67,7 @@ class SourceDriverMock {
   /// 3. Repeat without presenting the next input until needsInput() is true.
   /// @param partitionedOutput The UcxPartitionedOutput operator to drive.
   void sendAllData(UcxPartitionedOutput* partitionedOutput);
+  bool driveUntilNeedsInput(UcxPartitionedOutput* partitionedOutput);
 
   // Returns false when stopped, including while waiting for output capacity.
   bool waitUntilUnblocked(UcxPartitionedOutput* partitionedOutput);

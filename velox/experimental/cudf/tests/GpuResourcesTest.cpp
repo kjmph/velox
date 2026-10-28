@@ -24,6 +24,7 @@
 
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/detail/runtime_capabilities.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <cuda/memory_resource>
@@ -39,6 +40,7 @@
 #include <latch>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace facebook::velox;
@@ -232,7 +234,7 @@ class GpuMemoryAdmissionTest : public ::testing::Test {
     EXPECT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
   }
 
-  rmm::device_async_resource_ref makeResource(
+  cuda::mr::device_resource_ref makeResource(
       std::string_view mode,
       ResourceKind kind = ResourceKind::kPrimary) {
     auto& resource = kind == ResourceKind::kPrimary ? primary_ : output_;
@@ -248,8 +250,8 @@ class GpuMemoryAdmissionTest : public ::testing::Test {
 
  private:
   cudaStream_t stream_{nullptr};
-  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> primary_;
-  std::optional<cuda::mr::any_resource<cuda::mr::device_accessible>> output_;
+  std::optional<cuda::mr::any_device_resource> primary_;
+  std::optional<cuda::mr::any_device_resource> output_;
 };
 
 TEST_F(GpuMemoryAdmissionTest, unregisteredResourceDoesNotInferAdmission) {
@@ -383,11 +385,19 @@ class UnobservableGpuMemoryAdmissionTest
       public ::testing::WithParamInterface<const char*> {};
 
 TEST_P(UnobservableGpuMemoryAdmissionTest, letsAllocatorDecide) {
+  const std::string_view mode{GetParam()};
+  // Use the same capability check as RMM before constructing its async
+  // managed resource. These modes are unavailable on CUDA 12.x builds.
+  if ((mode == "managed_async" || mode == "prefetch_managed_async") &&
+      !rmm::detail::runtime_async_managed_alloc::is_supported()) {
+    GTEST_SKIP() << "Async managed memory requires CUDA 13.0 or higher and "
+                    "concurrent managed access support";
+  }
   // A device-only estimate must not reject an allocation without observing
   // allocator capacity: pool/arena retain reusable bytes, and managed memory
   // may allocate beyond device memory. Impossible headroom distinguishes the
   // explicit unavailable fallback from accidental physical-only admission.
-  auto resource = makeResource(GetParam());
+  auto resource = makeResource(mode);
   const auto info = currentDeviceMemoryInfo();
   ASSERT_TRUE(info.has_value());
   EXPECT_FALSE(info->hasAdmissionStats);

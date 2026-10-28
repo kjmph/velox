@@ -24,15 +24,11 @@ namespace facebook::velox::ucx_exchange {
 constexpr int kPipelineId = 0;
 constexpr uint32_t kPartitionId = 0;
 
-namespace {
-
-void driveUntilNeedsInput(UcxPartitionedOutput* partitionedOutput) {
+bool SourceDriverMock::driveUntilNeedsInput(
+    UcxPartitionedOutput* partitionedOutput) {
   while (!partitionedOutput->needsInput() && !partitionedOutput->isFinished()) {
-    ContinueFuture future;
-    const auto blocked = partitionedOutput->isBlocked(&future);
-    if (blocked != exec::BlockingReason::kNotBlocked) {
-      future.wait();
-      continue;
+    if (!waitUntilUnblocked(partitionedOutput)) {
+      return false;
     }
     // needsInput() can remain false with no queue future when the operator has
     // an internal input suffix or partition batch to drain. Real Driver calls
@@ -40,9 +36,8 @@ void driveUntilNeedsInput(UcxPartitionedOutput* partitionedOutput) {
     // next input.
     partitionedOutput->getOutput();
   }
+  return waitUntilUnblocked(partitionedOutput);
 }
-
-} // namespace
 
 SourceDriverMock::SourceDriverMock(
     std::shared_ptr<facebook::velox::exec::Task> task,
@@ -116,7 +111,9 @@ void SourceDriverMock::sendAllData(UcxPartitionedOutput* partitionedOutput) {
     }
     // Match Driver's input contract: an unblocked operator may still be
     // draining internal state and therefore not need input yet.
-    driveUntilNeedsInput(partitionedOutput);
+    if (!driveUntilNeedsInput(partitionedOutput)) {
+      return;
+    }
     VELOX_CHECK(
         partitionedOutput->needsInput(),
         "Source operator finished before all mock inputs were consumed");
@@ -134,7 +131,9 @@ void SourceDriverMock::sendAllData(UcxPartitionedOutput* partitionedOutput) {
   // Driver signals end-of-input only after the sink asks for another batch.
   // This also exercises multi-chunk inputs whose previous addInput initiated
   // more than one internal output chunk.
-  driveUntilNeedsInput(partitionedOutput);
+  if (!driveUntilNeedsInput(partitionedOutput)) {
+    return;
+  }
   partitionedOutput->noMoreInput();
 
   // Continue calling getOutput() until finished

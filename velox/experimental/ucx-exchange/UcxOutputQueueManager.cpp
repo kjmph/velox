@@ -123,6 +123,16 @@ bool UcxOutputQueueManager::checkTransferCapacity(
   return false;
 }
 
+bool UcxOutputQueueManager::waitForAnyTransferCapacity(
+    std::string_view taskId,
+    const std::vector<UcxOutputQueue::TransferCapacityRequest>& requests,
+    ContinueFuture* future) {
+  if (auto queue = getQueueIfActive(taskId)) {
+    return queue->waitForAnyTransferCapacity(requests, future);
+  }
+  return false;
+}
+
 bool UcxOutputQueueManager::reserveTransferBytes(
     std::string_view taskId,
     int destination,
@@ -256,7 +266,10 @@ std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getDataWithQueue(
     std::string_view taskId,
     int destination,
     UcxManagedDataAvailableCallback notify) {
-  VELOX_CHECK_GE(destination, 0);
+  if (destination < 0) {
+    notify(nullptr, nullptr, /*numRows=*/0, {});
+    return nullptr;
+  }
   std::shared_ptr<UcxOutputQueue> outputQueue;
   bool taskRemoved = false;
   std::string taskIdStr{taskId};

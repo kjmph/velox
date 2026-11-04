@@ -70,7 +70,7 @@ std::unique_ptr<cudf::column> createKeyNullMask(
     cudf::table_view tableView,
     const std::vector<cudf::size_type>& partitionKeyIndices,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   VELOX_CHECK(!partitionKeyIndices.empty());
 
   auto result =
@@ -283,7 +283,7 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
         if (replicateNulls_) {
           auto nullMask = createKeyNullMask(
               tableView, partitionKeyIndices, stream, get_temp_mr());
-          auto replicatedNullRows = cudf::apply_boolean_mask(
+          auto replicatedNullRows = cudf::apply_retention_mask(
               tableView, nullMask->view(), stream, get_temp_mr());
           if (replicatedNullRows->num_rows() > 0) {
             auto nullPartitionResult = cudf::hash_partition(

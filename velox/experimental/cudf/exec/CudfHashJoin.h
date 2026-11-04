@@ -36,9 +36,12 @@
 #include <cudf/join/hash_join.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace facebook::velox::cudf_velox {
@@ -62,10 +65,14 @@ class CudfHashJoinBuild : public CudfJoinBuild {
 
  protected:
   void recordInputStats(const CudfVector& input) override;
+  CudfVectorPtr prepareInput(CudfVectorPtr input) override;
   void buildAndPublish(std::vector<CudfVectorPtr> inputs) override;
 
  private:
   std::shared_ptr<const core::HashJoinNode> joinNode_;
+  std::vector<cudf::size_type> buildKeyIndices_;
+  std::optional<std::pair<cudf::size_type, cudf::size_type>> simpleNotEqual_;
+  RowTypePtr minMaxSummaryType_;
 };
 
 /**
@@ -144,6 +151,8 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   RowTypePtr buildType_;
   /** @brief Cached evaluator for post-join filter column */
   std::shared_ptr<CudfExpression> filterEvaluator_;
+  std::optional<cudf::size_type> simpleNotEqualLeftIndex_;
+  std::optional<cudf::size_type> simpleNotEqualRightIndex_;
 
   bool rightPrecomputed_{false};
 
@@ -222,6 +231,20 @@ class CudfHashJoinProbe : public CudfOperatorBase {
       size_t batchIndex,
       cudf::table_view buildView) const;
 
+  using JoinIndices = std::pair<
+      std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+      std::unique_ptr<cuda::device_buffer<cudf::size_type>>>;
+
+  JoinIndices computeInnerJoinIndices(
+      size_t buildTableIndex,
+      cudf::table_view leftKeyView,
+      cuda::stream_ref stream);
+
+  JoinIndices computeProbeUniqueInnerJoinIndices(
+      cudf::table_view leftKeyView,
+      cudf::table_view rightKeyView,
+      cuda::stream_ref stream);
+
   /**
    * @brief Performs inner join between probe table and all build tables.
    * @param leftTable Probe-side table to join
@@ -279,6 +302,10 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   std::vector<JoinOutput> leftSemiProjectJoin(
       cudf::table_view leftTableView,
       cuda::stream_ref stream);
+
+  std::vector<JoinOutput> leftSemiProjectMinMaxJoin(
+      cudf::table_view leftTableView,
+      cuda::stream_ref stream);
   /**
    * @brief Performs right semi filter join between probe table and all build
    * tables.
@@ -310,6 +337,20 @@ class CudfHashJoinProbe : public CudfOperatorBase {
   JoinOutput unfilteredOutput(
       cudf::table_view leftTableView,
       cudf::column_view leftIndicesCol,
+      cudf::table_view rightTableView,
+      cudf::column_view rightIndicesCol,
+      cuda::stream_ref stream);
+  /**
+   * @brief Constructs left-join output when probe rows are already in output
+   * order.
+   *
+   * For a LEFT join against a build side with unique keys, cuDF returns one
+   * right-side index per probe row. The left side is therefore the identity
+   * projection of the probe table and does not need a materialized
+   * [0, row_count) index vector or a gather.
+   */
+  JoinOutput unfilteredOutputWithIdentityLeft(
+      cudf::table_view leftTableView,
       cudf::table_view rightTableView,
       cudf::column_view rightIndicesCol,
       cuda::stream_ref stream);

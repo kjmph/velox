@@ -159,7 +159,7 @@ struct GroupbyAggregator {
   virtual void addGroupbyRequest(
       GroupbyAggregationRequestBuilder& builder,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) {
+      cuda::mr::device_resource_ref mr) {
     addGroupbyRequest(builder.tableView(), builder.requests(), stream, mr);
   }
 

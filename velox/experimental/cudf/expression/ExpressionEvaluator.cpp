@@ -213,7 +213,7 @@ cudf::column_view columnWithType(
     cudf::data_type targetType,
     std::unique_ptr<cudf::column>& converted,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   auto const view = asView(input);
   if (view.type() == targetType) {
     return view;
@@ -227,7 +227,7 @@ const cudf::scalar* scalarWithType(
     cudf::data_type targetType,
     std::unique_ptr<cudf::scalar>& converted,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (input.type() == targetType) {
     return &input;
   }
@@ -246,7 +246,7 @@ cudf::column_view widenCompactDecimal(
     cudf::column_view input,
     std::unique_ptr<cudf::column>& converted,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   if (input.type().id() != cudf::type_id::DECIMAL32) {
     return input;
   }
@@ -2068,7 +2068,7 @@ class SwitchFunction : public CudfFunction {
   ColumnOrView eval(
       std::vector<ColumnOrView>& inputColumns,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const override {
+      cuda::mr::device_resource_ref mr) const override {
     // Readers may preserve narrower physical types, e.g. DECIMAL32 for a
     // logical short decimal, while literals use Velox's DECIMAL64. cuDF
     // requires both copy_if_else inputs to have the same physical type.

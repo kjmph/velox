@@ -3069,10 +3069,10 @@ TEST_F(HashJoinTest, rightJoinWithBatchConcat) {
     return makeRowVector({
         makeFlatVector<int32_t>(
             kRowsPerBatch,
-            [batch](auto row) { return batch * kRowsPerBatch + row; }),
+            [=](auto row) { return batch * kRowsPerBatch + row; }),
         makeFlatVector<int32_t>(
             kRowsPerBatch,
-            [batch](auto row) { return 1'000 + batch * kRowsPerBatch + row; }),
+            [=](auto row) { return 1'000 + batch * kRowsPerBatch + row; }),
     });
   });
   auto build = makeRowVector(

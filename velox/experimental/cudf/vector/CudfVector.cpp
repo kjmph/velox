@@ -26,6 +26,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_stream.hpp>
+#include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -106,7 +107,6 @@ CudfVector::CudfVector(
   logDefaultStreamIfNeeded(stream_, "CudfVector(table)");
   auto& tablePtr = std::get<std::unique_ptr<cudf::table>>(tableStorage_);
   rebindTable(tablePtr, stream_);
-  flatSize_ = tablePtr->alloc_size();
   tabView_ = tablePtr->view();
   flatSize_ = estimateTableSize(tabView_);
 }
@@ -234,9 +234,10 @@ void CudfVector::runReleaseCallback(
 }
 
 std::unique_ptr<cudf::table> CudfVector::release() {
-  flatSize_ = 0;
+  VELOX_CHECK(hasStorage(tableStorage_), "CudfVector was already released");
   if (auto* tablePtr =
           std::get_if<std::unique_ptr<cudf::table>>(&tableStorage_)) {
+    flatSize_ = 0;
     return std::move(*tablePtr);
   }
   if (auto* packedPtr =
@@ -245,9 +246,10 @@ std::unique_ptr<cudf::table> CudfVector::release() {
     auto mr = (*packedPtr)->data.gpu_data->memory_resource();
     (*packedPtr)->data.gpu_data->set_stream(stream_);
     auto materializedTable =
-        std::make_unique<cudf::table>(tabView_, stream_, mr);
+        std::make_unique<cudf::table>(tabView_, stream_, withTempMr(mr));
     // Wait for both the copy and stream-ordered free before returning credit.
     packedPtr->reset();
+    flatSize_ = 0;
     try {
       stream_.sync();
     } catch (...) {
@@ -260,10 +262,11 @@ std::unique_ptr<cudf::table> CudfVector::release() {
   }
 
   if (auto* ownerPtr = std::get_if<ViewOwner>(&tableStorage_)) {
-    auto materializedTable =
-        std::make_unique<cudf::table>(tabView_, stream_, get_output_mr());
+    auto materializedTable = std::make_unique<cudf::table>(
+        tabView_, stream_, withTempMr(get_output_mr()));
     stream_.sync();
     ownerPtr->reset();
+    flatSize_ = 0;
     runReleaseCallback();
     return materializedTable;
   }
@@ -324,7 +327,15 @@ void orderCudfVectorDeallocationsAfterStream(
   bool allRebound = true;
   for (const auto& vector : vectors) {
     VELOX_CHECK_NOT_NULL(vector);
-    allRebound &= vector->rebindStream(stream);
+    if (vector->hasViewOwner()) {
+      // An opaque owner cannot be rebound. Order its original deallocation
+      // stream after the last read, without synchronizing the host.
+      if (vector->stream().get() != stream.get()) {
+        cudf::detail::join_streams(std::span(&stream, 1), vector->stream());
+      }
+    } else {
+      allRebound &= vector->rebindStream(stream);
+    }
   }
   VELOX_CHECK(allRebound, "Cannot rebind a released CudfVector");
 }

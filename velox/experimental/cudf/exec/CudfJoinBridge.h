@@ -21,6 +21,7 @@
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
 
+#include <cudf/join/distinct_hash_join.hpp>
 #include <cudf/join/hash_join.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -48,6 +49,7 @@ struct CudfJoinBuildResult {
 struct CudfHashJoinBuildData {
   std::vector<std::shared_ptr<cudf::table>> tables;
   std::vector<std::shared_ptr<cudf::hash_join>> hashJoins;
+  std::vector<std::shared_ptr<cudf::distinct_hash_join>> distinctHashJoins{};
 };
 
 /// The single concatenated build-side table.

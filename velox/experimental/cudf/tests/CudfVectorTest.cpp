@@ -47,7 +47,7 @@ using namespace facebook::velox::test;
 
 namespace facebook::velox::cudf_velox {
 
-rmm::device_async_resource_ref get_output_mr() {
+cuda::mr::device_resource_ref get_output_mr() {
   return cudf::get_current_device_resource_ref();
 }
 
@@ -265,8 +265,11 @@ TEST_F(
 
   // Deliberately oversize both allocations. estimateFlatSize() describes the
   // logical column, rather than exposing allocator padding or capacity.
-  rmm::device_buffer data(
-      dataBytes + 128, stream.view(), cudf::get_current_device_resource_ref());
+  cuda::device_buffer<std::byte> data(
+      stream.view(),
+      cudf::get_current_device_resource_ref(),
+      dataBytes + 128,
+      cuda::no_init);
   auto nullMask = cudf::create_null_mask(
       (nullMaskBytes + 128) * 8,
       cudf::mask_state::UNINITIALIZED,
@@ -309,10 +312,11 @@ TEST_F(CudfVectorTest, ownedTableEstimateIncludesStringAndNestedChildren) {
   const auto charsBytes = static_cast<std::size_t>(kNumChars);
 
   auto makeOversizedBuffer = [&](std::size_t logicalBytes) {
-    return rmm::device_buffer(
-        logicalBytes + 128,
+    return cuda::device_buffer<std::byte>(
         stream.view(),
-        cudf::get_current_device_resource_ref());
+        cudf::get_current_device_resource_ref(),
+        logicalBytes + 128,
+        cuda::no_init);
   };
 
   auto makeNullMask = [&](std::size_t bytes) {
@@ -342,7 +346,8 @@ TEST_F(CudfVectorTest, ownedTableEstimateIncludesStringAndNestedChildren) {
   auto strings = std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::STRING},
       kNumStrings,
-      rmm::device_buffer{},
+      cuda::device_buffer<std::byte>{
+          stream.view(), cudf::get_current_device_resource_ref()},
       makeNullMask(0),
       0,
       std::move(stringChildren));
@@ -362,7 +367,8 @@ TEST_F(CudfVectorTest, ownedTableEstimateIncludesStringAndNestedChildren) {
       std::make_unique<cudf::column>(
           cudf::data_type{cudf::type_id::LIST},
           kNumLists,
-          rmm::device_buffer{},
+          cuda::device_buffer<std::byte>{
+              stream.view(), cudf::get_current_device_resource_ref()},
           makeNullMask(listNullMaskBytes + 128),
           0,
           std::move(listChildren)));
@@ -620,9 +626,7 @@ TEST_F(CudfVectorTest, packedTableReleaseRunsCallbackAfterBackingStorageReset) {
   auto table =
       makeTable(stream.view(), cudf::get_current_device_resource_ref());
   auto packedColumns = cudf::pack(
-      table->view(),
-      stream.view(),
-      rmm::to_device_async_resource_ref_checked(&resource));
+      table->view(), stream.view(), cuda::mr::device_resource_ref{resource});
   stream.view().sync();
   auto tableView = cudf::unpack(packedColumns);
   auto packedTable = std::make_unique<cudf::packed_table>(
@@ -660,9 +664,7 @@ TEST_F(
   auto table =
       makeTable(stream.view(), cudf::get_current_device_resource_ref());
   auto packedColumns = cudf::pack(
-      table->view(),
-      stream.view(),
-      rmm::to_device_async_resource_ref_checked(&resource));
+      table->view(), stream.view(), cuda::mr::device_resource_ref{resource});
   stream.view().sync();
   auto tableView = cudf::unpack(packedColumns);
   auto packedTable = std::make_unique<cudf::packed_table>(
@@ -694,8 +696,7 @@ TEST_F(CudfVectorTest, sharedOwnerReleaseDropsOwnerAfterMaterializing) {
   RecordingAsyncDeviceResource resource;
 
   std::shared_ptr<cudf::table> owner(
-      makeTable(
-          stream.view(), rmm::to_device_async_resource_ref_checked(&resource))
+      makeTable(stream.view(), cuda::mr::device_resource_ref{resource})
           .release());
   stream.view().sync();
 
@@ -766,8 +767,9 @@ TEST_F(CudfVectorTest, releaseCallbackFollowsLogicalStreamDeallocation) {
         targetStream.view(),
         [&](std::exception_ptr error) {
           EXPECT_FALSE(error);
-          EXPECT_GT(resource.deallocationCount(), 0);
-          EXPECT_EQ(resource.lastDeallocationStream(), targetStream.value());
+          EXPECT_GT(resource.deallocationStreams().size(), 0);
+          EXPECT_EQ(
+              resource.deallocationStreams().back(), targetStream.value());
           ++callbackCount;
         });
   }
@@ -827,8 +829,9 @@ TEST_F(CudfVectorTest, packedStorageReturnsReceiveCreditsOnce) {
         [&](std::exception_ptr error) {
           EXPECT_FALSE(error);
           ++callbacks;
-          EXPECT_GT(resource.deallocationCount(), 0);
-          EXPECT_EQ(resource.lastDeallocationStream(), targetStream.value());
+          EXPECT_GT(resource.deallocationStreams().size(), 0);
+          EXPECT_EQ(
+              resource.deallocationStreams().back(), targetStream.value());
           EXPECT_EQ(cudaStreamQuery(targetStream.value()), cudaSuccess);
         });
     resource.reset();

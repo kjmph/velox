@@ -3032,6 +3032,28 @@ class PartitionedOutputNode : public PlanNode {
       const std::vector<TypedExprPtr>& keys,
       int numPartitions,
       bool replicateNullsAndAny,
+      PartitionFunctionSpecPtr partitionFunctionSpec,
+      RowTypePtr outputType,
+      ShuffleOptions shuffleOptions,
+      PlanNodePtr source)
+      : PartitionedOutputNode(
+            id,
+            kind,
+            keys,
+            numPartitions,
+            replicateNullsAndAny,
+            false,
+            std::move(partitionFunctionSpec),
+            std::move(outputType),
+            std::move(shuffleOptions),
+            std::move(source)) {}
+
+  PartitionedOutputNode(
+      const PlanNodeId& id,
+      Kind kind,
+      const std::vector<TypedExprPtr>& keys,
+      int numPartitions,
+      bool replicateNullsAndAny,
       bool replicateNulls,
       PartitionFunctionSpecPtr partitionFunctionSpec,
       RowTypePtr outputType,

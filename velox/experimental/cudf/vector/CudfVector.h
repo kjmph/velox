@@ -107,6 +107,11 @@ class CudfVector : public RowVector {
     return stream_;
   }
 
+  bool hasViewOwner() const {
+    auto* owner = std::get_if<ViewOwner>(&tableStorage_);
+    return owner && *owner;
+  }
+
   /// Returns a view of the underlying table. Throws after release().
   cudf::table_view getTableView() const;
 
@@ -119,7 +124,7 @@ class CudfVector : public RowVector {
   /// future deallocation.
   /// This only changes future stream/deallocation association. It does not make
   /// 'stream' wait on the previous stream or any producer stream.
-  /// Returns false if the storage was already taken by release().
+  /// Returns false for released storage or a shared view on another stream.
   bool rebindStream(cuda::stream_ref stream);
 
   uint64_t estimateFlatSize() const override;
@@ -141,7 +146,7 @@ class CudfVector : public RowVector {
       ViewOwner>;
   TableStorage tableStorage_;
 
-  // Views either the owned table or the packed table. Invalid after release().
+  // Views the active storage. Invalid after release().
   cudf::table_view tabView_;
 
   cuda::stream_ref stream_;
@@ -154,7 +159,8 @@ using CudfVectorPtr = std::shared_ptr<CudfVector>;
 /// Orders CudfVector deallocations after work on a target stream.
 ///
 /// Rebinds each input's device buffers to 'stream' so stream-ordered memory
-/// resources free the inputs after prior work on that stream. Throws if any
+/// resources free the inputs after prior work on that stream. For opaque view
+/// owners the original stream waits for those reads instead. Throws if any
 /// input was passed to CudfVector::release(), after rebinding the others.
 void orderCudfVectorDeallocationsAfterStream(
     std::span<const CudfVectorPtr> vectors,

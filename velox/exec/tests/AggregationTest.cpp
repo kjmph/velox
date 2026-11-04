@@ -1193,7 +1193,8 @@ TEST_F(AggregationTest, intermediateWithAbandonAndReorderedInputs) {
       toPlanStats(task->taskStats())
           .at(intermediateNodeId)
           .customStats
-          .at(std::string(HashAggregation::kAbandonedPartialAggregationRows))
+          .at(std::string(
+              HashAggregationStatNames::kAbandonedPartialAggregationRows))
           .sum,
       0);
 }

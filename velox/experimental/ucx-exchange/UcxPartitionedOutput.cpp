@@ -1151,8 +1151,7 @@ void UcxPartitionedOutput::flushPending() {
             "flushPending::concatenate",
             nullptr);
         mergedTable = cudf::concatenate(views, stream, tempMrs());
-        orderCudfVectorDeallocationsAfterStream(
-            vectorOwners, inputStreams, stream);
+        orderCudfVectorDeallocationsAfterStream(vectorOwners, stream);
         vectorOwners.clear();
         tableView = mergedTable->view();
       }

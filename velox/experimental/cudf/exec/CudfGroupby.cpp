@@ -79,7 +79,7 @@ std::unique_ptr<cudf::column> takeGroupbyResultColumn(
     std::vector<cudf::groupby::aggregation_result>& results,
     const GroupbyAggregationResultRef& ref,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   VELOX_CHECK_LT(ref.requestIndex, results.size());
   VELOX_CHECK_LT(ref.resultIndex, results[ref.requestIndex].results.size());
 
@@ -350,7 +350,7 @@ struct SimpleGroupbyAggregator final : GroupbyAggregator {
   void addGroupbyRequest(
       GroupbyAggregationRequestBuilder& builder,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     outputRef_.reset();
     if constexpr (
         MakeAggregation ==
@@ -907,7 +907,7 @@ struct GroupbyMeanAggregator : GroupbyAggregator {
   void addGroupbyRequest(
       GroupbyAggregationRequestBuilder& builder,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) override {
+      cuda::mr::device_resource_ref mr) override {
     partialRefs_.reset();
     if (step == core::AggregationNode::Step::kPartial && !maskIndex) {
       partialRefs_ = builder.addPartialMean(inputIndex, reusableInputKey);

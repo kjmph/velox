@@ -1083,7 +1083,12 @@ TEST_F(SubfieldFilterAstTest, decimal32Range) {
   const SubfieldFilterDecimalTypes decimalTypes{
       {columnName, {cudf::type_id::DECIMAL32, 2}}};
   const auto& expr = createAstFromSubfieldFilter(
-      subfield, *filter, tree, scalars, rowType, &decimalTypes);
+      subfield,
+      *filter,
+      tree,
+      scalars,
+      rowType,
+      {.decimalTypes = &decimalTypes});
 
   ASSERT_EQ(scalars.size(), 2);
   EXPECT_EQ(scalars[0]->type().id(), cudf::type_id::DECIMAL32);
@@ -1133,7 +1138,12 @@ TEST_F(SubfieldFilterAstTest, decimal32SingleValue) {
   const SubfieldFilterDecimalTypes decimalTypes{
       {columnName, {cudf::type_id::DECIMAL32, 2}}};
   const auto& expr = createAstFromSubfieldFilter(
-      subfield, *filter, tree, scalars, rowType, &decimalTypes);
+      subfield,
+      *filter,
+      tree,
+      scalars,
+      rowType,
+      {.decimalTypes = &decimalTypes});
 
   ASSERT_EQ(scalars.size(), 1);
   EXPECT_EQ(scalars[0]->type().id(), cudf::type_id::DECIMAL32);

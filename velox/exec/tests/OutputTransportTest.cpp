@@ -186,7 +186,8 @@ class OutputTransportTest : public HiveConnectorTestBase {
       const std::string& transportType) {
     auto plan = PlanBuilder()
                     .tableScan(ROW({"c0"}, {BIGINT()}))
-                    .partitionedOutputBroadcast({}, "Presto", transportType)
+                    .setShuffleOptions({.transportKind = transportType})
+                    .partitionedOutputBroadcast()
                     .planFragment();
     return Task::create(
         taskId,
@@ -434,7 +435,7 @@ TEST_F(OutputTransportTest, replaysTerminalBufferUpdateReceivedBeforeStart) {
   EXPECT_EQ(stats->buffersStats.size(), kNumDestinations);
 
   task->requestCancel();
-  waitForTaskCompletion(task.get());
+  ASSERT_TRUE(TaskMonitor::waitForCompletion(*task));
 }
 
 TEST_F(

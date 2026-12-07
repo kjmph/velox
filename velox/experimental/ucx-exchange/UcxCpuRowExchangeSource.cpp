@@ -115,6 +115,7 @@ struct CpuRowMetadataReceiveContext {
 
   std::vector<uint8_t> buffer;
   CpuRowCallbackOnce callbackOnce;
+  int64_t metadataNs{0};
 };
 
 ParsedCpuHandshakeResponse parseCpuHandshakeResponse(
@@ -1007,6 +1008,9 @@ void UcxCpuRowExchangeSource::getMetadata(uint32_t sequenceNumber) {
                   << " status=" << ucs_status_string(status);
               return;
             }
+            if (CpuRowBundleObservation::enabled() && status == UCS_OK) {
+              context->metadataNs = CpuRowBundleObservation::now();
+            }
             if (auto self = weak.lock()) {
               self->enqueueStateEvent(
                   self,
@@ -1063,6 +1067,7 @@ void UcxCpuRowExchangeSource::onMetadata(
   VELOX_CHECK(!metadataBuffer.empty(), "CPU metadata receive buffer is empty");
 
   auto ptr = std::make_shared<DataAndMetadata>();
+  ptr->metadataNs = metadataContext->metadataNs;
   ptr->sequenceNumber = sequenceNumber;
   ptr->metadata = UcxCpuRowMetadataMsg::deserialize(metadataBuffer.data());
 
@@ -1135,6 +1140,9 @@ void UcxCpuRowExchangeSource::startDataReceive(
   // bytes. The indexed completion tracker ignores repeated callbacks for the
   // same frame; the last unique completion invokes onData with UCS_OK (or the
   // first error seen).
+  if (ptr->metadataNs) {
+    ptr->postNs = CpuRowBundleObservation::now();
+  }
   for (size_t i = 0; i < numFrames; ++i) {
     auto req =
         endpointRef_->endpoint_
@@ -1162,6 +1170,9 @@ void UcxCpuRowExchangeSource::startDataReceive(
                   if (result.state ==
                       CpuRowFrameCompletionTracker::State::kPending) {
                     return;
+                  }
+                  if (state->metadataNs) {
+                    state->lastFrameNs = CpuRowBundleObservation::now();
                   }
                   if (auto self = weak.lock()) {
                     self->enqueueStateEvent(
@@ -1246,6 +1257,15 @@ void UcxCpuRowExchangeSource::onData(
     ptr->frameBufs.clear();
 
     auto received = std::make_unique<UcxCpuRowPayload>();
+    if (ptr->metadataNs) {
+      received->observation =
+          std::make_unique<CpuRowBundleObservation>(CpuRowBundleObservation{
+              fmt::format("{}:{}", host_, port_),
+              static_cast<int64_t>(ptr->metadata.frameSizes.size()),
+              ptr->metadataNs,
+              ptr->postNs,
+              ptr->lastFrameNs});
+    }
     received->data = std::move(chain);
     received->numBytes = ptr->metadata.dataSizeBytes;
     received->numRows = 0; // unknown until deserialization

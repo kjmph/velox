@@ -30,6 +30,7 @@
 #include "velox/core/PlanNode.h"
 #include "velox/exec/OutputBuffer.h" // for the Stats structure
 #include "velox/exec/Task.h"
+#include "velox/experimental/ucx-exchange/CpuRowBundleObservation.h"
 
 /// CPU RowVector mirror of UcxQueues.h. Structure intentionally tracks
 /// the cudf version closely so future merging/templating is mechanical.
@@ -51,6 +52,7 @@ struct UcxCpuRowPayload {
   std::unique_ptr<folly::IOBuf> data;
   int32_t numRows{0};
   int64_t numBytes{0};
+  std::unique_ptr<CpuRowBundleObservation> observation;
 };
 
 /// Callback fired when data becomes available on a destination queue. A

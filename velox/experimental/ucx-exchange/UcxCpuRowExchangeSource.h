@@ -119,6 +119,9 @@ class UcxCpuRowExchangeSource
   // frames complete we build the chain and enqueue.
   struct DataAndMetadata {
     uint32_t sequenceNumber{0};
+    int64_t metadataNs{0};
+    int64_t postNs{0};
+    int64_t lastFrameNs{0};
     UcxCpuRowMetadataMsg metadata;
     std::vector<std::shared_ptr<uint8_t>> frameBufs;
     std::unique_ptr<CpuRowFrameCompletionTracker> completion;

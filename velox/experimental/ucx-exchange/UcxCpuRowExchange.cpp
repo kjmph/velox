@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchange.h"
+#include <fmt/format.h>
 #include "velox/common/Casts.h"
 #include "velox/exec/OperatorUtils.h"
 
@@ -147,6 +148,10 @@ RowVectorPtr UcxCpuRowExchange::getOutput() {
   // may take many getOutput() calls when the bundle contains many
   // serialized vectors.
   if (!currentPage_) {
+    if (currentReceived_->observation && planNodeId() == "1837") {
+      currentReceived_->observation->firstTouchNs =
+          CpuRowBundleObservation::now();
+    }
     currentPage_ = std::make_unique<PrestoSerializedPage>(
         std::move(currentReceived_->data),
         /*onDestructionCb=*/nullptr,
@@ -188,6 +193,30 @@ RowVectorPtr UcxCpuRowExchange::getOutput() {
   RowVectorPtr out;
   std::swap(out, result_);
   VELOX_CHECK_NOT_NULL(out, "Deserialize must produce a result");
+  if (currentReceived_->observation &&
+      currentReceived_->observation->firstTouchNs && out->size() > 0) {
+    // Sample immediately after the first nonempty vector, before publishing
+    // stats. Move out the marker: later vectors from this bundle must not
+    // count.
+    const auto first = CpuRowBundleObservation::now();
+    auto t = std::move(currentReceived_->observation);
+    const auto bytes = currentReceived_->numBytes;
+    const auto prefix =
+        fmt::format("veraBundleV1.{}.{}.", t->peer, t->sizeBin(bytes));
+    auto s = stats_.wlock();
+    using Unit = RuntimeCounter::Unit;
+    auto add = [&](const char* name, int64_t value, Unit unit) {
+      s->addRuntimeStat(prefix + name, RuntimeCounter(value, unit));
+    };
+    add("bytes", bytes, Unit::kBytes);
+    add("frames", t->frames, Unit::kNone);
+    add("metaToPost", t->postNs - t->metadataNs, Unit::kNanos);
+    add("postToLast", t->lastFrameNs - t->postNs, Unit::kNanos);
+    add("metaToLast", t->lastFrameNs - t->metadataNs, Unit::kNanos);
+    add("lastToTouch", t->firstTouchNs - t->lastFrameNs, Unit::kNanos);
+    add("touchToFirst", first - t->firstTouchNs, Unit::kNanos);
+    add("lastToFirst", first - t->lastFrameNs, Unit::kNanos);
+  }
 
   // Update the running row-size estimate so subsequent batches size
   // correctly relative to preferredOutputBatchBytes.

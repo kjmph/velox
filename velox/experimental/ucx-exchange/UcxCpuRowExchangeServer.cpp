@@ -16,7 +16,9 @@
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchangeServer.h"
 #include <glog/logging.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include "velox/common/EnumDefine.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
@@ -101,7 +103,31 @@ constexpr int64_t kStandaloneFrameMinBytes = 512L << 10; // 512 KiB
 // dispatch, single-threaded Communicator progress) dominates over the
 // memory cost. Tail sends (queue contents below this target) ship as
 // whatever is queued.
-constexpr int64_t kBundleTargetBytes = 64L << 20; // 64 MiB
+// Diagnostic only: read once per process. The unset path is the original
+// 64 MiB target. This is not a strict maximum: the last whole chunk may
+// cross the target. No changes to how producers enqueue or are woken.
+static int64_t cpuRowBundleTargetBytes() {
+  static const int64_t bytes = []() -> int64_t {
+    const auto* raw = std::getenv("VELOX_UCX_CPU_BUNDLE_TARGET_MIB");
+    if (raw == nullptr) {
+      return 64LL << 20;
+    }
+    std::string_view value(raw);
+    constexpr std::string_view kWhitespace{" \t\r\n\v\f"};
+    const auto begin = value.find_first_not_of(kWhitespace);
+    if (begin != std::string_view::npos) {
+      value =
+          value.substr(begin, value.find_last_not_of(kWhitespace) - begin + 1);
+    }
+    VELOX_CHECK(
+        value == "8" || value == "64",
+        "VELOX_UCX_CPU_BUNDLE_TARGET_MIB must be 8 or 64");
+    const int64_t target = (value == "8" ? 8LL : 64LL) << 20;
+    LOG(INFO) << "VERA_Q18_CPU_BUNDLE_TARGET_BYTES=" << target;
+    return target;
+  }();
+  return bytes;
+}
 
 void UcxCpuRowExchangeServer::setState(ServerState newState) {
   state_.store(newState, std::memory_order_seq_cst);
@@ -512,7 +538,7 @@ void UcxCpuRowExchangeServer::sendData(
   if (abortRequested_.load(std::memory_order_acquire)) {
     return;
   }
-  // Drain the queue up to kBundleTargetBytes. The collected chunks are
+  // Drain the queue up to the byte target. The collected chunks are
   // then packed into ~kFrameTargetBytes frames before the metadata is
   // built; the receiver allocates one buffer per frame and we must
   // advertise the post-pack sizes, not the per-chunk sizes.
@@ -521,7 +547,8 @@ void UcxCpuRowExchangeServer::sendData(
   if (firstChunk) {
     combinedBytes = firstChunk->numBytes;
     chunks.push_back(std::move(firstChunk));
-    while (combinedBytes < kBundleTargetBytes) {
+    const auto targetBytes = cpuRowBundleTargetBytes();
+    while (combinedBytes < targetBytes) {
       VELOX_CHECK_NOT_NULL(
           outputQueue_, "CPU row output queue is missing while bundling");
       auto extra = outputQueue_->tryGetData(partitionKey_.destination);

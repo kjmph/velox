@@ -252,6 +252,10 @@ class UcxCpuRowOutputQueue
   // half full to keep the pipe fed without a producer herd.
   static constexpr int32_t kContinuePct = 50;
 
+  // Called once a real task and its output kind are known (also for
+  // placeholders).
+  void initializeBufferLimits();
+
   /// Grows queues_ to numBuffers during construction or while holding mutex_.
   /// For broadcast output, each new destination receives all retained payloads
   /// before a possible end-of-stream marker.

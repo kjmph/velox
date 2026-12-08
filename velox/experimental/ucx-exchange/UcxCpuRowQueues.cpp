@@ -16,9 +16,13 @@
 #include "velox/experimental/ucx-exchange/UcxCpuRowQueues.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
+
+#include <folly/String.h>
 
 namespace facebook::velox::ucx_exchange {
 namespace {
@@ -166,6 +170,31 @@ std::string UcxCpuRowDestinationQueue::toString() {
 
 // ---------- UcxCpuRowOutputQueue ----------
 
+void UcxCpuRowOutputQueue::initializeBufferLimits() {
+  maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
+  const char* raw = kind_ == core::PartitionedOutputNode::Kind::kPartitioned
+      ? std::getenv("VELOX_UCX_CPU_OUTPUT_RESUME_PCT")
+      : nullptr;
+  auto pct = kContinuePct;
+  if (raw != nullptr) {
+    const auto value = folly::trimWhitespace(folly::StringPiece(raw));
+    VELOX_USER_CHECK(
+        value == "50" || value == "90",
+        "VELOX_UCX_CPU_OUTPUT_RESUME_PCT must be 50 or 90");
+    pct = value == "90" ? 90 : kContinuePct;
+  }
+  // floor(maxSize_ * pct / 100), without overflowing the intermediate.
+  continueSize_ = (maxSize_ / 100) * pct + ((maxSize_ % 100) * pct) / 100;
+  if (raw != nullptr) {
+    // One receipt per worker, outside the enqueue/dequeue path.
+    static std::once_flag once;
+    std::call_once(once, [&] {
+      LOG(INFO) << "UCX_CPU_PARTITIONED_OUTPUT_RESUME pct=" << pct
+                << " high_bytes=" << maxSize_ << " low_bytes=" << continueSize_;
+    });
+  }
+}
+
 UcxCpuRowOutputQueue::UcxCpuRowOutputQueue(
     std::shared_ptr<exec::Task> task,
     uint32_t numDestinations,
@@ -174,8 +203,7 @@ UcxCpuRowOutputQueue::UcxCpuRowOutputQueue(
     : task_(task), kind_(kind), numDrivers_(numDrivers) {
   if (task_) {
     slotTrace_ = CpuRowSlotTrace::stage(task_->taskId(), "4.");
-    maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
-    continueSize_ = (maxSize_ * kContinuePct) / 100;
+    initializeBufferLimits();
   }
   queues_.reserve(numDestinations);
   for (int i = 0; i < numDestinations; ++i) {
@@ -200,8 +228,7 @@ bool UcxCpuRowOutputQueue::initialize(
   numDrivers_ = numDrivers;
   task_ = task;
   slotTrace_ = CpuRowSlotTrace::stage(task_->taskId(), "4.");
-  maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
-  continueSize_ = (maxSize_ * kContinuePct) / 100;
+  initializeBufferLimits();
   if (numDestinations > queues_.size()) {
     addOutputBuffersLocked(numDestinations);
   }

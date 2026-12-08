@@ -17,8 +17,10 @@
 #include "velox/experimental/ucx-exchange/UcxCpuRowQueues.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <optional>
 
+#include <folly/ScopeGuard.h>
 #include <folly/io/IOBuf.h>
 #include <gtest/gtest.h>
 
@@ -945,6 +947,55 @@ TEST_F(UcxCpuRowOutputQueueTest, directHandoffAccountsUntilCallbackReturns) {
 
   task->requestAbort().wait();
   queue->terminate();
+}
+
+TEST_F(UcxCpuRowOutputQueueTest, partitionedProducerResumeBoundary) {
+  constexpr auto kEnv = "VELOX_UCX_CPU_OUTPUT_RESUME_PCT";
+  const auto* raw = std::getenv(kEnv);
+  const std::optional<std::string> previous =
+      raw ? std::make_optional<std::string>(raw) : std::nullopt;
+  SCOPE_EXIT {
+    if (previous) {
+      setenv(kEnv, previous->c_str(), 1);
+    } else {
+      unsetenv(kEnv);
+    }
+  };
+  constexpr int64_t kHigh = 1LL << 30; // makeTask's maxOutputBufferSize
+  auto task = makeTask("partitioned-producer-resume");
+  for (const char* setting :
+       {static_cast<const char*>(nullptr), "50", " 90 "}) {
+    ASSERT_EQ(setting ? setenv(kEnv, setting, 1) : unsetenv(kEnv), 0);
+    const auto low = kHigh *
+        (setting && std::string_view(setting) == " 90 " ? 90 : 50) / 100;
+    for (bool late : {false, true}) {
+      auto queue =
+          std::make_shared<UcxCpuRowOutputQueue>(late ? nullptr : task, 1, 1);
+      if (late) {
+        ASSERT_TRUE(queue->initialize(task, 1, 1));
+      }
+      queue->enqueue(0, makePayload("to low+1", kHigh - low - 1), 1);
+      queue->enqueue(0, makePayload("to low", 1), 1);
+      EXPECT_FALSE(queue->checkBlocked(nullptr));
+      queue->enqueue(0, makePayload("rest", low), 1);
+      ContinueFuture future;
+      ASSERT_TRUE(queue->checkBlocked(&future)); // exactly at high
+      ASSERT_NE(queue->tryGetData(0), nullptr);
+      EXPECT_FALSE(future.isReady()); // one byte above low
+      ASSERT_NE(queue->tryGetData(0), nullptr);
+      EXPECT_TRUE(future.isReady()); // exactly at low
+      queue->terminate();
+    }
+  }
+  ASSERT_EQ(setenv(kEnv, "91", 1), 0);
+  EXPECT_THROW(
+      std::make_shared<UcxCpuRowOutputQueue>(task, 1, 1), VeloxUserError);
+  for (auto kind :
+       {core::PartitionedOutputNode::Kind::kArbitrary,
+        core::PartitionedOutputNode::Kind::kBroadcast}) {
+    EXPECT_NO_THROW(std::make_shared<UcxCpuRowOutputQueue>(task, 1, 1, kind));
+  }
+  task->requestAbort().wait();
 }
 
 TEST_F(

@@ -23,6 +23,7 @@
 #include <memory>
 #include "velox/common/EnumDeclare.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuRowSlotTrace.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowOutputQueueManager.h"
@@ -154,6 +155,9 @@ class UcxCpuRowExchangeServer
   // Hash of the partition-key string, used to derive UCX message tags.
   // See UcxExchangeProtocol.h for the tag layout.
   const uint32_t partitionKeyHash_;
+  CpuRowSlotTrace slotTrace_{
+      CpuRowSlotTrace::stage(partitionKey_.taskId, "4.")};
+  CpuRowSlotTrace::Row slotRow_{};
 
   std::atomic<ServerState> state_;
   std::atomic<bool> closed_{false};

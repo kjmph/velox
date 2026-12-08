@@ -1007,6 +1007,36 @@ TEST_F(
   queue->terminate();
 }
 
+TEST_F(UcxCpuRowOutputQueueTest, slotTraceNeedsBothEmptyQueueAndWaitingDriver) {
+  UcxCpuRowExchangeQueue queue(2, true);
+  std::vector<ContinuePromise> wake;
+  ContinuePromise stale = ContinuePromise::makeEmpty();
+  ContinueFuture future;
+  CpuRowSlotTrace::Row row{};
+  bool end = false;
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex());
+    queue.enqueueLocked(makePayload("not starved"), wake, &row);
+    EXPECT_EQ(row[3], 0);
+    ASSERT_NE(queue.dequeueLocked(0, &end, &future, &stale), nullptr);
+    EXPECT_EQ(queue.dequeueLocked(0, &end, &future, &stale), nullptr);
+    // One driver is parked. One buffered payload can be consumed by the
+    // other driver, so this first enqueue need not wake the parked driver.
+    queue.enqueueLocked(makePayload("ready"), wake, &row);
+    EXPECT_GT(row[3], 0);
+    EXPECT_GE(row[4], row[3]);
+    EXPECT_TRUE(wake.empty());
+    ASSERT_NE(queue.dequeueLocked(1, &end, &future, &stale), nullptr);
+    queue.enqueueLocked(makePayload("next"), wake, &row);
+    EXPECT_GT(row[3], 0);
+    queue.enqueueLocked(makePayload("already buffered"), wake, &row);
+    EXPECT_EQ(row[3], 0);
+  }
+  for (auto& p : wake) {
+    p.setValue();
+  }
+}
+
 TEST_F(
     UcxCpuRowOutputQueueTest,
     registerFirstBackpressureWakeIsLinearizedWithDrain) {

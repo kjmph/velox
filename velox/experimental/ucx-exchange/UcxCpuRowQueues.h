@@ -31,6 +31,7 @@
 #include "velox/exec/OutputBuffer.h" // for the Stats structure
 #include "velox/exec/Task.h"
 #include "velox/experimental/ucx-exchange/CpuRowBundleObservation.h"
+#include "velox/experimental/ucx-exchange/CpuRowSlotTrace.h"
 
 /// CPU RowVector mirror of UcxQueues.h. Structure intentionally tracks
 /// the cudf version closely so future merging/templating is mechanical.
@@ -53,6 +54,8 @@ struct UcxCpuRowPayload {
   int32_t numRows{0};
   int64_t numBytes{0};
   std::unique_ptr<CpuRowBundleObservation> observation;
+  // Local only: producer FIFO insertion or receiver metadata observation.
+  int64_t slotTraceNs{0};
 };
 
 /// Callback fired when data becomes available on a destination queue. A
@@ -291,6 +294,7 @@ class UcxCpuRowOutputQueue
       core::PartitionedOutputNode::Kind::kPartitioned};
 
   std::atomic<bool> initialized_{false};
+  bool slotTrace_{false};
 
   // For broadcast: payloads kept around so late-arriving destinations
   // can be backfilled. Cleared once noMoreQueues_ is set.

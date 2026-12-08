@@ -38,7 +38,8 @@ void UcxCpuRowExchangeQueue::close() {
 
 void UcxCpuRowExchangeQueue::enqueueLocked(
     UcxCpuRowReceivedPtr&& data,
-    std::vector<ContinuePromise>& promises) {
+    std::vector<ContinuePromise>& promises,
+    CpuRowSlotTrace::Row* traceRow) {
   if (data == nullptr) {
     ++numCompleted_;
     auto completedPromises = checkCompleteLocked();
@@ -49,6 +50,13 @@ void UcxCpuRowExchangeQueue::enqueueLocked(
     return;
   }
 
+  if (traceWait_) {
+    if (traceRow != nullptr) {
+      (*traceRow)[3] = emptyWaitSince_;
+      (*traceRow)[4] = CpuRowSlotTrace::now();
+    }
+    emptyWaitSince_ = 0;
+  }
   queue_.push_back(std::move(data));
 
   while (!promises_.empty()) {
@@ -130,12 +138,14 @@ UcxCpuRowReceivedPtr UcxCpuRowExchangeQueue::dequeueLocked(
       *atEnd = true;
     } else {
       addPromiseLocked(consumerId, future, stalePromise);
+      observeEmptyWaitLocked();
     }
     return data;
   }
 
   data = std::move(queue_.front());
   queue_.pop_front();
+  observeEmptyWaitLocked();
 
   return data;
 }

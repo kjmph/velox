@@ -119,6 +119,7 @@ class UcxCpuRowExchangeSource
   // frames complete we build the chain and enqueue.
   struct DataAndMetadata {
     uint32_t sequenceNumber{0};
+    int64_t slotMetadataNs{0};
     int64_t metadataNs{0};
     int64_t postNs{0};
     int64_t lastFrameNs{0};
@@ -204,6 +205,9 @@ class UcxCpuRowExchangeSource
   const std::string taskId_;
 
   const PartitionKey partitionKey_;
+  CpuRowSlotTrace slotTrace_{
+      CpuRowSlotTrace::stage(taskId_, "2.") &&
+      CpuRowSlotTrace::stage(partitionKey_.taskId, "4.")};
   const uint32_t partitionKeyHash_;
 
   std::atomic<ReceiverState> state_;

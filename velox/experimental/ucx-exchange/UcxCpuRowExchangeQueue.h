@@ -33,8 +33,10 @@ using UcxCpuRowReceivedPtr = std::unique_ptr<UcxCpuRowPayload>;
 
 class UcxCpuRowExchangeQueue {
  public:
-  explicit UcxCpuRowExchangeQueue(int32_t numberOfConsumers)
-      : numberOfConsumers_{numberOfConsumers} {
+  explicit UcxCpuRowExchangeQueue(
+      int32_t numberOfConsumers,
+      bool traceWait = false)
+      : numberOfConsumers_{numberOfConsumers}, traceWait_(traceWait) {
     VELOX_CHECK_GE(numberOfConsumers, 1);
   }
 
@@ -56,7 +58,8 @@ class UcxCpuRowExchangeQueue {
   /// any) and returns its promise.
   void enqueueLocked(
       UcxCpuRowReceivedPtr&& data,
-      std::vector<ContinuePromise>& promises);
+      std::vector<ContinuePromise>& promises,
+      CpuRowSlotTrace::Row* traceRow = nullptr);
 
   /// Mark the queue as errored. All pending promises are returned and
   /// the next dequeue throws.
@@ -151,6 +154,14 @@ class UcxCpuRowExchangeQueue {
   }
 
   const int32_t numberOfConsumers_;
+  const bool traceWait_;
+  int64_t emptyWaitSince_{0}; // protected by mutex_; excludes EOS-only tail
+  void observeEmptyWaitLocked() {
+    if (traceWait_ && emptyWaitSince_ == 0 && queue_.empty() &&
+        !promises_.empty()) {
+      emptyWaitSince_ = CpuRowSlotTrace::now();
+    }
+  }
 
   int numCompleted_{0};
   int numSources_{0};

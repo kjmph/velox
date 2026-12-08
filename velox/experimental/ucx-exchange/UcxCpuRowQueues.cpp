@@ -173,6 +173,7 @@ UcxCpuRowOutputQueue::UcxCpuRowOutputQueue(
     core::PartitionedOutputNode::Kind kind)
     : task_(task), kind_(kind), numDrivers_(numDrivers) {
   if (task_) {
+    slotTrace_ = CpuRowSlotTrace::stage(task_->taskId(), "4.");
     maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
     continueSize_ = (maxSize_ * kContinuePct) / 100;
   }
@@ -198,6 +199,7 @@ bool UcxCpuRowOutputQueue::initialize(
   kind_ = kind;
   numDrivers_ = numDrivers;
   task_ = task;
+  slotTrace_ = CpuRowSlotTrace::stage(task_->taskId(), "4.");
   maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
   continueSize_ = (maxSize_ * kContinuePct) / 100;
   if (numDestinations > queues_.size()) {
@@ -303,6 +305,9 @@ void UcxCpuRowOutputQueue::enqueue(
       success = true;
     } else {
       VELOX_CHECK_LT(destination, queues_.size());
+      if (slotTrace_) {
+        sharedData->slotTraceNs = CpuRowSlotTrace::now();
+      }
       success = enqueuePartitionedOutputLocked(
           destination, std::move(sharedData), dataAvailableCallbacks);
       if (success) {

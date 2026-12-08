@@ -545,6 +545,9 @@ void UcxCpuRowExchangeServer::sendData(
   std::vector<std::shared_ptr<UcxCpuRowPayload>> chunks;
   int64_t combinedBytes = 0;
   if (firstChunk) {
+    if (slotTrace_.on) {
+      slotRow_[2] = firstChunk->slotTraceNs;
+    }
     combinedBytes = firstChunk->numBytes;
     chunks.push_back(std::move(firstChunk));
     const auto targetBytes = cpuRowBundleTargetBytes();
@@ -652,6 +655,11 @@ void UcxCpuRowExchangeServer::sendData(
   auto metaCtx = std::make_shared<CpuRowMetaSendContext>();
   metaCtx->metadata = serializedMetadata;
 
+  if (slotTrace_.on) {
+    slotRow_[0] = sequenceNumber;
+    slotRow_[1] = combinedBytes;
+    slotRow_[3] = CpuRowSlotTrace::now(); // before metadata can be observed
+  }
   auto metaRequest =
       endpointRef_->endpoint_
           ->tagSendBuilder(
@@ -697,6 +705,9 @@ void UcxCpuRowExchangeServer::sendData(
   multiState->completion =
       std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
   ++inFlightSends_;
+  if (slotTrace_.on) {
+    slotRow_[4] = CpuRowSlotTrace::now();
+  }
 
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
   for (size_t frameIdx = 0; frameIdx < numFrames; ++frameIdx) {
@@ -753,6 +764,10 @@ void UcxCpuRowExchangeServer::sendFinalMetadata() {
 
   finalMetadataSent_ = true;
   const uint32_t sequenceNumber = sequenceNumber_++;
+  slotTrace_.finish(sequenceNumber, [&](const std::string& line) {
+    LOG(INFO) << "VQ18_SLOT1 TX " << partitionKey_.taskId << " "
+              << partitionKey_.destination << " - " << line;
+  });
 
   UcxCpuRowMetadataMsg metadataMsg;
   metadataMsg.dataSizeBytes = 0;
@@ -844,6 +859,10 @@ void UcxCpuRowExchangeServer::sendComplete(
   auto state = std::static_pointer_cast<CpuRowMultiSendState>(arg);
   VELOX_CHECK_GT(inFlightSends_, 0, "sendComplete without in-flight send");
   --inFlightSends_;
+  if (slotTrace_.on && status == UCS_OK) {
+    slotRow_[5] = CpuRowSlotTrace::now();
+    slotTrace_.add(slotRow_);
+  }
 
   if (status == UCS_OK) {
     // Completed UCXX requests are retained for the server lifetime, but their

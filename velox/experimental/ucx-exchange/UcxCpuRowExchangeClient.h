@@ -39,7 +39,10 @@ class UcxCpuRowExchangeClient
       : taskId_{std::move(taskId)},
         destination_(destination),
         kRequestDataSizesMaxWaitSec_(requestDataSizesMaxWaitSec),
-        queue_(std::make_shared<UcxCpuRowExchangeQueue>(numberOfConsumers)) {
+        queue_(
+            std::make_shared<UcxCpuRowExchangeQueue>(
+                numberOfConsumers,
+                CpuRowSlotTrace::stage(taskId_, "2."))) {
     VELOX_CHECK_GE(
         destination, 0, "Exchange client destination must not be negative");
   }

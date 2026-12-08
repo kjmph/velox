@@ -518,9 +518,18 @@ std::shared_ptr<UcxCpuRowExchangeSource> UcxCpuRowExchangeSource::getSelfPtr() {
 
 void UcxCpuRowExchangeSource::enqueue(UcxCpuRowReceivedPtr data) {
   std::vector<velox::ContinuePromise> queuePromises;
+  CpuRowSlotTrace::Row row{};
+  const bool trace = slotTrace_.on && data != nullptr;
+  if (trace) {
+    row = {nextDeliverySequence_, data->numBytes, data->slotTraceNs, 0, 0, 0};
+  }
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
-    queue_->enqueueLocked(std::move(data), queuePromises);
+    queue_->enqueueLocked(
+        std::move(data), queuePromises, trace ? &row : nullptr);
+  }
+  if (trace) {
+    slotTrace_.add(row);
   }
   for (auto& promise : queuePromises) {
     promise.setValue();
@@ -1069,6 +1078,10 @@ void UcxCpuRowExchangeSource::onMetadata(
   auto ptr = std::make_shared<DataAndMetadata>();
   ptr->metadataNs = metadataContext->metadataNs;
   ptr->sequenceNumber = sequenceNumber;
+  if (slotTrace_.on) {
+    ptr->slotMetadataNs =
+        CpuRowSlotTrace::now(); // after successful metadata receive
+  }
   ptr->metadata = UcxCpuRowMetadataMsg::deserialize(metadataBuffer.data());
 
   if (ptr->metadata.atEnd) {
@@ -1257,6 +1270,7 @@ void UcxCpuRowExchangeSource::onData(
     ptr->frameBufs.clear();
 
     auto received = std::make_unique<UcxCpuRowPayload>();
+    received->slotTraceNs = ptr->slotMetadataNs;
     if (ptr->metadataNs) {
       received->observation =
           std::make_unique<CpuRowBundleObservation>(CpuRowBundleObservation{
@@ -1279,6 +1293,10 @@ void UcxCpuRowExchangeSource::onData(
 void UcxCpuRowExchangeSource::drainCompletedData() {
   while (true) {
     if (atEnd_ && nextDeliverySequence_ == endSequence_) {
+      slotTrace_.finish(endSequence_, [&](const std::string& line) {
+        LOG(INFO) << "VQ18_SLOT1 RX " << partitionKey_.taskId << " "
+                  << partitionKey_.destination << " " << taskId_ << " " << line;
+      });
       deliverEndMarker();
       setState(ReceiverState::Done);
       return;

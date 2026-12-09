@@ -235,7 +235,10 @@ class UcxCpuRowExchangeSource
   std::atomic<bool> registered_{false};
   std::atomic<bool> backpressureActive_{false};
   bool dataEndpointAckNeeded_{false};
-  bool fetchReserved_{false};
+  CpuRowReservations fetchReservations_;
+  CpuRowPullWindow pullWindow_;
+  uint32_t peakCredits_{0}, grantsAhead_{0};
+  CpuRowFrameWindows frameWindows_;
   uint64_t fetchesSent_{0}, observedBytes_{0}, emptyWaitNs_{0}, budgetParks_{0};
   std::shared_ptr<ucxx::Request> fetchSend_;
   uint32_t dataEndpointPeerHostIdHash_{0};

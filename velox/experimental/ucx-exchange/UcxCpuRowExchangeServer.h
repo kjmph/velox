@@ -159,7 +159,7 @@ class UcxCpuRowExchangeServer
   const uint32_t partitionKeyHash_;
   CpuRowSlotTrace slotTrace_{
       CpuRowSlotTrace::stage(partitionKey_.taskId, "4.")};
-  CpuRowSlotTrace::Row slotRow_{};
+  uint32_t peakSends_{0};
 
   std::atomic<ServerState> state_;
   std::atomic<bool> closed_{false};

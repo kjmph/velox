@@ -60,11 +60,6 @@ const folly::
   return kNames;
 }
 
-// Keep CPU row exchange single-flight. Multiple in-flight bundles require a
-// sequence-indexed receive-credit path; the current state machine intentionally
-// posts the next metadata receive only after the previous bundle is complete.
-constexpr uint32_t kMaxInFlightBundles = 1;
-
 int32_t readIntEnv(
     const char* name,
     int32_t defaultValue,
@@ -345,10 +340,8 @@ void UcxCpuRowExchangeSource::process() {
         auto pending = std::move(pendingDataReceive_);
         setState(ReceiverState::ReadyToReceive);
         startDataReceive(std::move(pending));
-        if (getState() == ReceiverState::Done) {
-          continue;
-        }
-        return;
+        continue; // May now authorize the successor; do not wait for data
+                  // completion.
       }
       case ReceiverState::WaitingForData:
         // Legacy state from the single-flight receiver.
@@ -528,15 +521,17 @@ void UcxCpuRowExchangeSource::enqueue(UcxCpuRowReceivedPtr data) {
   const bool trace = slotTrace_.on && data != nullptr;
   if (trace) {
     row = {nextDeliverySequence_, data->numBytes, data->slotTraceNs, 0, 0, 0};
+    if (data->observation) {
+      frameWindows_.observe(
+          data->observation->postNs, data->observation->lastFrameNs);
+    }
   }
   std::vector<std::function<void()>> wakes;
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
     if (data && cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
-      VELOX_CHECK(
-          fetchReserved_, "CPU FETCH enqueue without receive reservation");
-      queue_->fetchBudget.settle(data->numBytes);
-      fetchReserved_ = false;
+      fetchReservations_.settle(
+          nextDeliverySequence_, data->numBytes, queue_->fetchBudget);
       observedBytes_ += data->numBytes;
       wakes = queue_->takeFetchWakesLocked();
     }
@@ -583,7 +578,7 @@ void UcxCpuRowExchangeSource::sendHandshake() {
       workerAddress.size());
 
   CpuRowHandshakeHeader header{};
-  const auto flow = static_cast<uint8_t>(cpuRowFetchMode());
+  const auto flow = cpuRowFetchWireMode();
   if (flow != 0) {
     ++header.headerSize;
   }
@@ -807,7 +802,7 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   }
 
   handshakeAccepted_ = true;
-  if (response.fetchMode != static_cast<uint8_t>(cpuRowFetchMode())) {
+  if (response.fetchMode != cpuRowFetchWireMode()) {
     // An older producer ignored the extension. It is READY-gated: abort it
     // on the selected endpoint without ever starting normal data exchange.
     queue_->setError("CPU FETCH mode was not echoed by the producer");
@@ -934,11 +929,6 @@ void UcxCpuRowExchangeSource::startAbortDrain() {
   if (!handshakeAccepted_ || getState() == ReceiverState::Done) {
     return;
   }
-  if (atEnd_) {
-    setState(ReceiverState::Done);
-    return;
-  }
-
   setState(ReceiverState::DrainingAfterAbort);
   backpressureActive_.store(false, std::memory_order_release);
   completedData_.clear();
@@ -953,6 +943,10 @@ void UcxCpuRowExchangeSource::startAbortDrain() {
 
   // The producer is READY-gated, so this receive is always posted before the
   // abort can make it publish its terminal metadata record.
+  if (atEnd_) {
+    processAbortDrain();
+    return;
+  }
   if (inFlightSequences_.empty()) {
     const auto sequenceNumber = nextMetadataSequence_++;
     inFlightSequences_.insert(sequenceNumber);
@@ -963,8 +957,10 @@ void UcxCpuRowExchangeSource::startAbortDrain() {
 
 void UcxCpuRowExchangeSource::processAbortDrain() {
   if (atEnd_) {
-    deliverEndMarker();
-    setState(ReceiverState::Done);
+    if (inFlightSequences_.empty()) {
+      deliverEndMarker();
+      setState(ReceiverState::Done);
+    }
     return;
   }
   if (pendingDataReceive_) {
@@ -985,10 +981,8 @@ bool UcxCpuRowExchangeSource::reserveFetch() {
     return true;
   }
   std::lock_guard<std::mutex> l(queue_->mutex());
-  VELOX_CHECK(!fetchReserved_);
-  if (queue_->fetchBudget.acquire()) {
+  if (fetchReservations_.acquire(nextMetadataSequence_, queue_->fetchBudget)) {
     queue_->fetchWaiters.erase(this);
-    fetchReserved_ = true;
     return true;
   }
   auto weak = weak_from_this();
@@ -1014,9 +1008,8 @@ void UcxCpuRowExchangeSource::releaseFetch() {
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
     queue_->fetchWaiters.erase(this);
-    if (fetchReserved_) {
-      queue_->fetchBudget.settle(0);
-      fetchReserved_ = false;
+    if (fetchReservations_.count) {
+      fetchReservations_.releaseAll(queue_->fetchBudget);
       wakes = queue_->takeFetchWakesLocked();
     }
   }
@@ -1027,8 +1020,13 @@ void UcxCpuRowExchangeSource::releaseFetch() {
 
 void UcxCpuRowExchangeSource::sendFetch(uint32_t sequence) {
   VELOX_CHECK(
-      fetchReserved_ && sequence == nextDeliverySequence_,
-      "CPU FETCH before previous enqueue");
+      sequence == fetchesSent_ && fetchReservations_.count > 0 &&
+          fetchReservations_.count <= cpuRowFetchDepth(),
+      "CPU FETCH without sequential, bounded credit");
+  if (slotTrace_.on) {
+    peakCredits_ = std::max(peakCredits_, fetchReservations_.count);
+    grantsAhead_ += sequence != nextDeliverySequence_;
+  }
   if (fetchSend_ && !fetchSend_->isCompleted()) {
     communicator_->deferRequestCleanup(std::move(fetchSend_));
   }
@@ -1067,7 +1065,12 @@ void UcxCpuRowExchangeSource::sendFetch(uint32_t sequence) {
 void UcxCpuRowExchangeSource::postReceiveWindow() {
   while (!atEnd_ && !closeRequested_.load(std::memory_order_acquire) &&
          !closed_.load(std::memory_order_acquire) &&
-         inFlightSequences_.size() < kMaxInFlightBundles) {
+         (cpuRowFetchMode() == CpuRowFetchMode::Pull
+              ? pullWindow_.mayGrant(
+                    nextMetadataSequence_,
+                    nextDeliverySequence_,
+                    cpuRowFetchDepth())
+              : inFlightSequences_.empty())) {
     if ((cpuRowFetchMode() != CpuRowFetchMode::Legacy ||
          !inFlightSequences_.empty()) &&
         pauseForBackpressureIfNeeded()) {
@@ -1222,8 +1225,7 @@ void UcxCpuRowExchangeSource::onMetadata(
     endSequence_ = sequenceNumber;
     inFlightSequences_.erase(sequenceNumber);
     if (getState() == ReceiverState::DrainingAfterAbort) {
-      deliverEndMarker();
-      setState(ReceiverState::Done);
+      processAbortDrain();
     } else {
       drainCompletedData();
     }
@@ -1345,6 +1347,10 @@ void UcxCpuRowExchangeSource::startDataReceive(
             .build();
     dataRequests_.push_back(std::move(req));
   }
+  if (cpuRowFetchMode() == CpuRowFetchMode::Pull &&
+      getState() != ReceiverState::DrainingAfterAbort) {
+    pullWindow_.framesPosted(sequenceNumber);
+  }
 }
 
 void UcxCpuRowExchangeSource::onData(
@@ -1437,6 +1443,13 @@ void UcxCpuRowExchangeSource::drainCompletedData() {
     if (atEnd_ && nextDeliverySequence_ == endSequence_) {
       if (slotTrace_.on && cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
         std::lock_guard<std::mutex> l(queue_->mutex());
+        VELOX_CHECK_EQ(
+            fetchReservations_.count, 1, "Only the EOS credit may remain");
+        LOG(INFO) << "VQ18_DEPTH1 RX " << partitionKey_.taskId << " "
+                  << partitionKey_.destination << " " << taskId_ << " "
+                  << cpuRowFetchDepth() << " " << peakCredits_ << " "
+                  << grantsAhead_ << " " << frameWindows_.seen << " "
+                  << frameWindows_.overlapped;
         LOG(INFO) << "VQ18_FETCH1 RX " << partitionKey_.taskId << " "
                   << partitionKey_.destination << " " << taskId_ << " "
                   << endSequence_ << " " << fetchesSent_ << " "

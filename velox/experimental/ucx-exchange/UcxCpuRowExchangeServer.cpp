@@ -52,9 +52,6 @@ serverStateNames() {
   return kNames;
 }
 
-// Keep CPU row exchange single-flight to match the receive-side state machine.
-constexpr uint32_t kMaxInFlightBundles = 1;
-
 } // namespace
 
 VELOX_DEFINE_EMBEDDED_ENUM_NAME(
@@ -86,6 +83,7 @@ struct CpuRowSendFrame {
 // completion invokes sendComplete. `frames` keeps every byte UCX is reading
 // from alive across the whole bundle's DMA.
 struct CpuRowMultiSendState {
+  CpuRowSlotTrace::Row trace{};
   std::vector<CpuRowSendFrame> frames;
   std::unique_ptr<CpuRowFrameCompletionTracker> completion;
 };
@@ -514,8 +512,8 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
     return;
   }
 
-  while (inFlightSends_ < kMaxInFlightBundles) {
-    if (abortRequested_.load(std::memory_order_acquire)) {
+  while (inFlightSends_ < cpuRowFetchDepth()) {
+    if (abortRequested_.load(std::memory_order_acquire) || finalMetadataSent_) {
       return;
     }
     const bool pull = cpuRowFetchMode() == CpuRowFetchMode::Pull;
@@ -542,6 +540,11 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
       return;
     }
     if (hasPendingData_) {
+      if (!pendingData_ && inFlightSends_ != 0) {
+        // Publish natural EOS (and its terminal trace) only after every
+        // committed send completes. Keep the EOS grant until then.
+        return;
+      }
       if (pull) {
         const bool hadGrant = fetchGate_.consume();
         VELOX_CHECK(hadGrant, "CPU response without a FETCH");
@@ -623,10 +626,11 @@ void UcxCpuRowExchangeServer::sendData(
   // built; the receiver allocates one buffer per frame and we must
   // advertise the post-pack sizes, not the per-chunk sizes.
   std::vector<std::shared_ptr<UcxCpuRowPayload>> chunks;
+  auto multiState = std::make_shared<CpuRowMultiSendState>();
   int64_t combinedBytes = 0;
   if (firstChunk) {
     if (slotTrace_.on) {
-      slotRow_[2] = firstChunk->slotTraceNs;
+      multiState->trace[2] = firstChunk->slotTraceNs;
     }
     combinedBytes = firstChunk->numBytes;
     chunks.push_back(std::move(firstChunk));
@@ -659,8 +663,6 @@ void UcxCpuRowExchangeServer::sendData(
   //     flushed when the running total hits the target.
   // Goal: keep UCX request overhead bounded without copying pages that are
   // already large enough to stand alone.
-  auto multiState = std::make_shared<CpuRowMultiSendState>();
-
   if (!chunks.empty()) {
     std::vector<std::shared_ptr<UcxCpuRowPayload>> pendingChunks;
     int64_t pendingBytes = 0;
@@ -743,9 +745,10 @@ void UcxCpuRowExchangeServer::sendData(
   metaCtx->metadata = serializedMetadata;
 
   if (slotTrace_.on) {
-    slotRow_[0] = sequenceNumber;
-    slotRow_[1] = combinedBytes;
-    slotRow_[3] = CpuRowSlotTrace::now(); // before metadata can be observed
+    multiState->trace[0] = sequenceNumber;
+    multiState->trace[1] = combinedBytes;
+    multiState->trace[3] =
+        CpuRowSlotTrace::now(); // before metadata can be observed
   }
   auto metaRequest =
       endpointRef_->endpoint_
@@ -793,7 +796,8 @@ void UcxCpuRowExchangeServer::sendData(
       std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
   ++inFlightSends_;
   if (slotTrace_.on) {
-    slotRow_[4] = CpuRowSlotTrace::now();
+    multiState->trace[4] = CpuRowSlotTrace::now();
+    peakSends_ = std::max(peakSends_, inFlightSends_);
   }
 
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
@@ -853,6 +857,9 @@ void UcxCpuRowExchangeServer::sendFinalMetadata(int64_t oversizeBytes) {
   const uint32_t sequenceNumber = sequenceNumber_++;
   if (slotTrace_.on && cpuRowFetchMode() != CpuRowFetchMode::Legacy &&
       !abortRequested_.load() && !oversizeBytes) {
+    LOG(INFO) << "VQ18_DEPTH1 TX " << partitionKey_.taskId << " "
+              << partitionKey_.destination << " " << cpuRowFetchDepth() << " "
+              << peakSends_;
     LOG(INFO) << "VQ18_FETCH1 TX " << partitionKey_.taskId << " "
               << partitionKey_.destination << " " << sequenceNumber << " "
               << fetchGate_.accepted << " " << grantWaitNs_;
@@ -956,8 +963,8 @@ void UcxCpuRowExchangeServer::sendComplete(
   VELOX_CHECK_GT(inFlightSends_, 0, "sendComplete without in-flight send");
   --inFlightSends_;
   if (slotTrace_.on && status == UCS_OK) {
-    slotRow_[5] = CpuRowSlotTrace::now();
-    slotTrace_.add(slotRow_);
+    state->trace[5] = CpuRowSlotTrace::now();
+    slotTrace_.add(state->trace);
   }
 
   if (status == UCS_OK) {

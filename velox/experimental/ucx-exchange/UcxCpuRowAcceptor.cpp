@@ -110,7 +110,7 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
       sizeof(CpuRowHandshakeResponseHeader) + serverWorkerAddress.size());
   CpuRowHandshakeResponseHeader header;
   header.status = status;
-  header.reserved[0] = static_cast<uint8_t>(cpuRowFetchMode());
+  header.reserved[0] = cpuRowFetchWireMode();
   header.dataEndpointMode = dataEndpointMode;
   header.serverWorkerAddressBytes =
       static_cast<uint32_t>(serverWorkerAddress.size());
@@ -200,10 +200,10 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   }
 
   // READY-gate both endpoint modes. The source posts metadata receive zero
-  // before sending this ACK, which bounds producer progress to one committed
-  // bundle and makes a later abort drain deterministic.
+  // before sending this ACK. In pull mode a matching sequenced grant is
+  // also required for every committed response, including natural EOS.
   auto responseStatus = CpuRowHandshakeResponseStatus::kServerUnavailable;
-  if (parsedHandshake.fetchMode == static_cast<uint8_t>(cpuRowFetchMode())) {
+  if (parsedHandshake.fetchMode == cpuRowFetchWireMode()) {
     auto exchangeServer =
         UcxCpuRowExchangeServer::create(communicator, dataEpRef, key, true);
     exchangeServer->postDataEndpointAckReceive();

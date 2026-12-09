@@ -19,6 +19,9 @@
 #endif
 #include <gflags/gflags.h>
 #include <sys/stat.h>
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+#include <sys/syscall.h>
+#endif
 #include <ucp/api/ucp.h>
 #include <ucxx/api.h>
 #include <ucxx/utils/ucx.h>
@@ -413,6 +416,20 @@ void Communicator::run() {
             cudaGetErrorString(cudaStatus));
       },
       &cudaDevice);
+#elif defined(__linux__)
+  // Qualification only. Identify the actual threads, not a guessed comm
+  // name or whichever thread happens to be hottest. No per-poll logging.
+  if (std::getenv("VELOX_UCX_CPU_MAX_IN_FLIGHT_BUNDLES") &&
+      readBoolEnv("VELOX_UCX_CPU_SLOT_TRACE", false)) {
+    LOG(INFO) << "VQ18_THREADS dispatch " << ::getpid() << " "
+              << ::syscall(SYS_gettid) << " polling=" << int(!blockingMode);
+    worker_->setProgressThreadStartCallback(
+        [](void*) {
+          LOG(INFO) << "VQ18_THREADS progress " << ::getpid() << " "
+                    << ::syscall(SYS_gettid);
+        },
+        nullptr);
+  }
 #endif
 
   // A worker address is immutable for the lifetime of its UCX worker. Read it

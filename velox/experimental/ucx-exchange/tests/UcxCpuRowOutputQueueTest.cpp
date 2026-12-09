@@ -54,6 +54,59 @@ TEST(CpuRowFetchTest, oneReceiverGrantPerResponseIncludingEnd) {
   EXPECT_NE(getCpuRowFetchTag(17), getCpuRowAbortTag(17));
 }
 
+TEST(CpuRowFetchTest, boundedPullRequiresPostedDataBeforeTheNextGrant) {
+  EXPECT_EQ(parseCpuRowFetchDepth(nullptr, CpuRowFetchMode::Pull), 1);
+  EXPECT_EQ(parseCpuRowFetchDepth(" 2\n", CpuRowFetchMode::Pull), 2);
+  EXPECT_EQ(parseCpuRowFetchDepth("4", CpuRowFetchMode::Pull), 4);
+  EXPECT_THROW(
+      parseCpuRowFetchDepth("2", CpuRowFetchMode::Push), std::invalid_argument);
+  EXPECT_THROW(
+      parseCpuRowFetchDepth("-1", CpuRowFetchMode::Pull),
+      std::invalid_argument);
+  CpuRowPullWindow w;
+  EXPECT_TRUE(w.mayGrant(0, 0, 2));
+  EXPECT_FALSE(w.mayGrant(1, 0, 2)); // First response could be EOS.
+  w.framesPosted(0);
+  EXPECT_FALSE(w.mayGrant(1, 0, 1));
+  EXPECT_TRUE(w.mayGrant(1, 0, 2)); // Data 0 is posted but not yet enqueued.
+  EXPECT_THROW(w.framesPosted(0), std::logic_error);
+  w.framesPosted(1);
+  EXPECT_FALSE(w.mayGrant(2, 0, 2)); // Even if seq 1 completed ahead of seq 0.
+  EXPECT_TRUE(w.mayGrant(2, 1, 2));
+  EXPECT_FALSE(w.mayGrant(3, 2, 2)); // seq 2 is terminal: no fourth grant.
+}
+
+TEST(CpuRowFetchTest, pipelineCreditsAreOwnedUntilEnqueueOrTerminalCleanup) {
+  CpuRowFetchBudget budget;
+  CpuRowReservations a, b;
+  for (unsigned i = 0; i < 4; ++i) {
+    EXPECT_TRUE(a.acquire(i, budget));
+    EXPECT_TRUE(b.acquire(i, budget));
+  }
+  EXPECT_THROW(a.acquire(4, budget), std::logic_error);
+  EXPECT_THROW(a.settle(4, 1, budget), std::logic_error);
+  a.settle(0, 4096, budget);
+  EXPECT_TRUE(a.acquire(4, budget));
+  a.releaseAll(budget); // Abort; do not release the other source's credits.
+  EXPECT_EQ(a.count, 0);
+  EXPECT_EQ(budget.queued, 4096);
+  EXPECT_EQ(budget.reserved, 4 * budget.kGrant);
+  b.releaseAll(budget);
+  b.releaseAll(budget);
+  EXPECT_EQ(budget.reserved, 0);
+}
+
+TEST(CpuRowFetchTest, payloadOverlapUsesLastFrameNotOrderedEnqueue) {
+  CpuRowFrameWindows w;
+  w.observe(15, 50);
+  w.observe(21, 39);
+  w.observe(42, 60); // Prior bundle completed out of order, first still active.
+  w.observe(60, 70); // Touching intervals are not overlapping.
+  EXPECT_EQ(w.seen, 4);
+  EXPECT_EQ(w.overlapped, 2);
+  EXPECT_THROW(w.observe(40, 50), std::logic_error);
+}
+
 TEST(CpuRowFetchTest, sharedBudgetChargesOutstandingAndQueuedBytes) {
   CpuRowFetchBudget budget;
   for (unsigned i = 0; i < budget.kLimit / budget.kGrant; ++i) {

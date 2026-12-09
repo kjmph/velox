@@ -108,7 +108,8 @@ class UcxCpuRowExchangeQueue {
     if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
       VELOX_CHECK_LT(
           static_cast<uint64_t>(numSources_),
-          CpuRowFetchBudget::kLimit / CpuRowFetchBudget::kGrant,
+          CpuRowFetchBudget::kLimit / CpuRowFetchBudget::kGrant /
+              cpuRowFetchDepth(),
           "CPU FETCH diagnostic source count exceeds its reservation budget");
     }
     numSources_++;

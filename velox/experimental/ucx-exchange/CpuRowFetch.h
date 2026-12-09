@@ -29,8 +29,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -63,10 +65,78 @@ inline CpuRowFetchMode cpuRowFetchMode() {
   return mode;
 }
 
+// Default/legacy and push remain single-flight. The wire byte is echoed by
+// both endpoints so a worker with a different depth cannot silently accept.
+inline uint32_t parseCpuRowFetchDepth(const char* raw, CpuRowFetchMode mode) {
+  if (!raw) {
+    return 1;
+  }
+  constexpr std::string_view ws = " \t\r\n\v\f";
+  std::string_view s(raw);
+  const auto i = s.find_first_not_of(ws);
+  if (i != s.npos) {
+    s = s.substr(i, s.find_last_not_of(ws) - i + 1);
+  }
+  if (s == "1") {
+    return 1;
+  }
+  if (mode == CpuRowFetchMode::Pull && (s == "2" || s == "4")) {
+    return s == "2" ? 2 : 4;
+  }
+  throw std::invalid_argument(
+      "VELOX_UCX_CPU_MAX_IN_FLIGHT_BUNDLES: use 1, or 2/4 with pull");
+}
+
+inline uint32_t cpuRowFetchDepth() {
+  static const auto depth = parseCpuRowFetchDepth(
+      std::getenv("VELOX_UCX_CPU_MAX_IN_FLIGHT_BUNDLES"), cpuRowFetchMode());
+  return depth;
+}
+
+inline uint8_t cpuRowFetchWireMode() {
+  return static_cast<uint8_t>(cpuRowFetchMode()) + cpuRowFetchDepth() - 1;
+}
+
+// Permit a successor only once its predecessor is known to be DATA and all
+// its frame receives have been posted. Never grant past an unknown EOS.
+// Issued minus delivered includes completed but not yet enqueued bundles.
+struct CpuRowPullWindow {
+  uint32_t postedData{0};
+  bool mayGrant(uint32_t issued, uint32_t delivered, uint32_t depth) const {
+    return issued == postedData && delivered <= issued &&
+        issued - delivered < depth;
+  }
+  void framesPosted(uint32_t seq) {
+    if (seq != postedData) {
+      throw std::logic_error("out-of-order CPU FETCH metadata");
+    }
+    ++postedData;
+  }
+};
+
+// Called in enqueue (sequence) order, using receive-side monotonic times
+// already captured by the optional bundle observer. An outstanding FETCH or
+// unconsumed completed data alone does not count as overlapping payloads.
+struct CpuRowFrameWindows {
+  int64_t prevPost{0}, latestDone{0};
+  uint32_t seen{0}, overlapped{0};
+  void observe(int64_t post, int64_t done) {
+    if (post <= 0 || post < prevPost || done < post) {
+      throw std::logic_error("invalid receive frame timestamps");
+    }
+    ++seen;
+    overlapped += post < latestDone && post < done;
+    prevPost = post;
+    if (done > latestDone) {
+      latestDone = done;
+    }
+  }
+};
+
 // Operated under the receiving ExchangeQueue lock, identical in both arms.
 // The reservation is conservative, NOT the sender's (unchanged) bundle target.
-// At most 32 sources for this bounded experiment; when the queue is empty
-// every source can hold one reservation, even if other producers have no data.
+// At most 32 credits across this queue. Source admission reserves room
+// for every source's configured window when no payload is queued.
 struct CpuRowFetchBudget {
   static constexpr uint64_t kGrant = uint64_t{64} << 20;
   static constexpr uint64_t kLimit = uint64_t{2} << 30;
@@ -91,6 +161,41 @@ struct CpuRowFetchBudget {
     }
     reserved -= kGrant;
     queued += bytes;
+  }
+};
+
+// Per-source ownership of reservations in the shared receive queue. A frame
+// completing out of order keeps its credit until its ordered enqueue.
+struct CpuRowReservations {
+  std::array<std::optional<uint32_t>, 4> slots{};
+  uint32_t count{0};
+  bool acquire(uint32_t seq, CpuRowFetchBudget& budget) {
+    auto& slot = slots[seq % slots.size()];
+    if (slot.has_value()) {
+      throw std::logic_error("CPU FETCH reservation collision");
+    }
+    if (!budget.acquire()) {
+      return false;
+    }
+    slot = seq;
+    ++count;
+    return true;
+  }
+  void settle(uint32_t seq, uint64_t bytes, CpuRowFetchBudget& budget) {
+    auto& slot = slots[seq % slots.size()];
+    if (!slot || *slot != seq) {
+      throw std::logic_error("missing CPU FETCH reservation");
+    }
+    budget.settle(bytes);
+    slot.reset();
+    --count;
+  }
+  void releaseAll(CpuRowFetchBudget& budget) {
+    for (auto& slot : slots) {
+      if (slot) {
+        settle(*slot, 0, budget);
+      }
+    }
   }
 };
 

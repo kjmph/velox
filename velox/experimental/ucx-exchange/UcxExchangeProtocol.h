@@ -49,6 +49,13 @@ constexpr uint64_t HANDSHAKE_ACK_TAG = 0x05000000;
 constexpr uint64_t CPU_ROW_ABORT_TAG = 0x06000000;
 constexpr uint64_t GPU_HANDSHAKE_ACK_TAG = 0x07000000;
 constexpr uint64_t GPU_ABORT_TAG = 0x08000000;
+// Reverse-direction FETCH; partition hash in the tag, full sequence in the
+// message. A stream may have only one outstanding request.
+constexpr uint64_t CPU_ROW_FETCH_TAG = 0x09000000;
+
+inline uint64_t getCpuRowFetchTag(uint64_t hash) {
+  return (hash << 32) | CPU_ROW_FETCH_TAG;
+}
 
 // Implementation of the fowler-noll-vo hash function for 32 bits.
 uint32_t fnv1a_32(std::string_view s);

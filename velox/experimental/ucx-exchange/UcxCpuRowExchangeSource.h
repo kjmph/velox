@@ -169,6 +169,9 @@ class UcxCpuRowExchangeSource
   void processAbortDrain();
 
   void postReceiveWindow();
+  void sendFetch(uint32_t sequence);
+  bool reserveFetch();
+  void releaseFetch();
 
   void getMetadata(uint32_t sequenceNumber);
 
@@ -232,6 +235,9 @@ class UcxCpuRowExchangeSource
   std::atomic<bool> registered_{false};
   std::atomic<bool> backpressureActive_{false};
   bool dataEndpointAckNeeded_{false};
+  bool fetchReserved_{false};
+  uint64_t fetchesSent_{0}, observedBytes_{0}, emptyWaitNs_{0}, budgetParks_{0};
+  std::shared_ptr<ucxx::Request> fetchSend_;
   uint32_t dataEndpointPeerHostIdHash_{0};
 
   std::shared_ptr<ucxx::Request> handshakeRequest_{nullptr};

@@ -32,6 +32,7 @@ struct ParsedCpuHandshake {
   HandshakeMsg handshake;
   std::string_view sourceWorkerAddress;
   uint32_t sourceHostIdHash{0};
+  uint8_t fetchMode{0};
 };
 
 ParsedCpuHandshake parseCpuHandshake(ucxx::Buffer& buffer) {
@@ -87,7 +88,10 @@ ParsedCpuHandshake parseCpuHandshake(ucxx::Buffer& buffer) {
   return {
       header.handshake,
       std::string_view(address, header.sourceWorkerAddressBytes),
-      header.sourceHostIdHash};
+      header.sourceHostIdHash,
+      header.headerSize == sizeof(header) + 1
+          ? reinterpret_cast<const uint8_t*>(buffer.data())[sizeof(header)]
+          : uint8_t{0}};
 }
 
 std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
@@ -106,6 +110,7 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
       sizeof(CpuRowHandshakeResponseHeader) + serverWorkerAddress.size());
   CpuRowHandshakeResponseHeader header;
   header.status = status;
+  header.reserved[0] = static_cast<uint8_t>(cpuRowFetchMode());
   header.dataEndpointMode = dataEndpointMode;
   header.serverWorkerAddressBytes =
       static_cast<uint32_t>(serverWorkerAddress.size());
@@ -197,22 +202,23 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   // READY-gate both endpoint modes. The source posts metadata receive zero
   // before sending this ACK, which bounds producer progress to one committed
   // bundle and makes a later abort drain deterministic.
-  const bool waitForDataEndpointAck = true;
-  auto exchangeServer = UcxCpuRowExchangeServer::create(
-      communicator, dataEpRef, key, waitForDataEndpointAck);
-  exchangeServer->postDataEndpointAckReceive();
-  exchangeServer->postAbortReceive();
-
-  dataEpRef->addCommElem(exchangeServer);
-  if (!communicator->registerCommElement(exchangeServer)) {
-    return;
+  auto responseStatus = CpuRowHandshakeResponseStatus::kServerUnavailable;
+  if (parsedHandshake.fetchMode == static_cast<uint8_t>(cpuRowFetchMode())) {
+    auto exchangeServer =
+        UcxCpuRowExchangeServer::create(communicator, dataEpRef, key, true);
+    exchangeServer->postDataEndpointAckReceive();
+    exchangeServer->postAbortReceive();
+    dataEpRef->addCommElem(exchangeServer);
+    if (!communicator->registerCommElement(exchangeServer)) {
+      return;
+    }
+    responseStatus = toHandshakeResponseStatus(
+        UcxCpuRowOutputQueueManager::getInstanceRef()->registerExchangeServer(
+            exchangeServer));
+  } else {
+    LOG(ERROR) << "CPU FETCH handshake mode mismatch: " << key.toString();
   }
-  const auto admission =
-      UcxCpuRowOutputQueueManager::getInstanceRef()->registerExchangeServer(
-          exchangeServer);
-  const auto responseStatus = toHandshakeResponseStatus(admission);
-  if (admission !=
-      UcxCpuRowOutputQueueManager::ExchangeServerAdmission::kAccepted) {
+  if (responseStatus != CpuRowHandshakeResponseStatus::kAccepted) {
     // A rejected source must receive an explicit terminal response. The
     // bootstrap endpoint is shared, so closing it would disrupt unrelated
     // exchanges. The inactive server is aborted independently.

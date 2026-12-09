@@ -23,6 +23,7 @@
 #include <memory>
 #include "velox/common/EnumDeclare.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuRowFetch.h"
 #include "velox/experimental/ucx-exchange/CpuRowSlotTrace.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
@@ -116,6 +117,7 @@ class UcxCpuRowExchangeServer
 
   /// Pulls producer queue data while the bounded UCX send window has room.
   void fillSendWindow();
+  void receiveFetch();
 
   /// Installs one async queue waiter when no payload is immediately available.
   void requestData();
@@ -124,7 +126,7 @@ class UcxCpuRowExchangeServer
   void onDataAvailable(std::shared_ptr<UcxCpuRowPayload> data);
 
   /// Sends the end-of-stream metadata record.
-  void sendFinalMetadata();
+  void sendFinalMetadata(int64_t oversizeBytes = 0);
 
   /// UCX completion handler for the data send.
   void sendComplete(ucs_status_t status, std::shared_ptr<void> arg);
@@ -170,6 +172,9 @@ class UcxCpuRowExchangeServer
   bool waitingForData_{false};
   bool waitForDataEndpointAck_{false};
   bool dataEndpointAckReceived_{false};
+  CpuRowFetchGate fetchGate_;
+  int64_t readySinceNs_{0}, grantWaitNs_{0};
+  std::shared_ptr<ucxx::Request> fetchReceive_;
   bool hasPendingData_{false};
   bool finalMetadataSent_{false};
   bool finalMetadataCompleted_{false};

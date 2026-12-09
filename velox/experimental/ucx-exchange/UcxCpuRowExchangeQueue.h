@@ -19,6 +19,7 @@
 #include <memory>
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/future/VeloxPromise.h"
+#include "velox/experimental/ucx-exchange/CpuRowFetch.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowQueues.h"
 
 /// CPU RowVector mirror of UcxExchangeQueue. Same promise/dequeue
@@ -97,8 +98,19 @@ class UcxCpuRowExchangeQueue {
   std::vector<std::function<void()>> takeBackpressuredSourcesLocked(
       int32_t lowWaterMark);
 
+  // Called under mutex(). Callbacks schedule work only after unlocking.
+  CpuRowFetchBudget fetchBudget;
+  folly::F14FastMap<const void*, std::function<void()>> fetchWaiters;
+  std::vector<std::function<void()>> takeFetchWakesLocked();
+
   void addSourceLocked() {
     VELOX_CHECK(!noMoreSources_, "addSource called after noMoreSources");
+    if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
+      VELOX_CHECK_LT(
+          static_cast<uint64_t>(numSources_),
+          CpuRowFetchBudget::kLimit / CpuRowFetchBudget::kGrant,
+          "CPU FETCH diagnostic source count exceeds its reservation budget");
+    }
     numSources_++;
   }
 
@@ -109,6 +121,8 @@ class UcxCpuRowExchangeQueue {
  private:
   std::vector<ContinuePromise> closeLocked() {
     queue_.clear();
+    fetchBudget.queued = 0;
+    fetchWaiters.clear();
     backpressuredSources_.clear();
     return clearAllPromisesLocked();
   }

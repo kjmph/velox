@@ -35,6 +35,43 @@
 
 namespace facebook::velox::ucx_exchange {
 
+TEST(CpuRowFetchTest, oneReceiverGrantPerResponseIncludingEnd) {
+  CpuRowFetchGate gate;
+  CpuRowFetchGrant request;
+  EXPECT_FALSE(gate.consume()); // no unsolicited first data
+  EXPECT_TRUE(gate.accept(request, 0));
+  EXPECT_FALSE(gate.accept(request, 0));
+  EXPECT_TRUE(gate.consume());
+  EXPECT_FALSE(gate.consume()); // a local send completion isn't a grant
+  EXPECT_FALSE(gate.accept(request, 1));
+  request.sequence = 1;
+  request.maxBytes--;
+  EXPECT_FALSE(gate.accept(request, 1));
+  request.maxBytes++;
+  EXPECT_TRUE(gate.accept(request, 1));
+  EXPECT_TRUE(gate.consume()); // EOS at sequence 1
+  EXPECT_EQ(gate.accepted, 2);
+  EXPECT_NE(getCpuRowFetchTag(17), getCpuRowAbortTag(17));
+}
+
+TEST(CpuRowFetchTest, sharedBudgetChargesOutstandingAndQueuedBytes) {
+  CpuRowFetchBudget budget;
+  for (unsigned i = 0; i < budget.kLimit / budget.kGrant; ++i) {
+    ASSERT_TRUE(budget.acquire());
+  }
+  EXPECT_FALSE(budget.acquire());
+  budget.settle(8 << 20);
+  EXPECT_FALSE(budget.acquire()); // completed but unread bytes still count
+  budget.queued -= 8 << 20;
+  EXPECT_TRUE(budget.acquire());
+  EXPECT_THROW(budget.settle(budget.kGrant + 1), std::logic_error);
+  while (budget.reserved) {
+    budget.settle(0); // return unused reservation on EOS/close
+  }
+  EXPECT_EQ(budget.peak, budget.kLimit);
+  EXPECT_THROW(budget.settle(0), std::logic_error);
+}
+
 class UcxCpuRowOutputQueueTest : public testing::Test {
  protected:
   using Destination = UcxCpuRowPartitionedOutput::Destination;

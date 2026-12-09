@@ -93,6 +93,7 @@ struct ParsedCpuHandshakeResponse {
       CpuRowHandshakeResponseStatus::kAccepted};
   std::string_view serverWorkerAddress;
   uint32_t serverHostIdHash{0};
+  uint8_t fetchMode{0};
 };
 
 std::string_view handshakeResponseStatusName(
@@ -169,7 +170,8 @@ ParsedCpuHandshakeResponse parseCpuHandshakeResponse(
       header.dataEndpointMode,
       header.status,
       std::string_view(address, header.serverWorkerAddressBytes),
-      header.serverHostIdHash};
+      header.serverHostIdHash,
+      header.reserved[0]};
 }
 } // namespace
 
@@ -370,6 +372,7 @@ void UcxCpuRowExchangeSource::cleanUp() {
   }
   cleanupStarted_ = true;
   closed_.store(true, std::memory_order_release);
+  releaseFetch();
 
   if (communicator_) {
     // UCP cancellation is supported for tag receives, not tag sends. Retain
@@ -380,6 +383,9 @@ void UcxCpuRowExchangeSource::cleanUp() {
     }
     if (dataEndpointAckRequest_) {
       communicator_->deferRequestCleanup(std::move(dataEndpointAckRequest_));
+    }
+    if (fetchSend_) {
+      communicator_->deferRequestCleanup(std::move(fetchSend_));
     }
     if (abortRequest_) {
       communicator_->deferRequestCleanup(std::move(abortRequest_));
@@ -523,13 +529,28 @@ void UcxCpuRowExchangeSource::enqueue(UcxCpuRowReceivedPtr data) {
   if (trace) {
     row = {nextDeliverySequence_, data->numBytes, data->slotTraceNs, 0, 0, 0};
   }
+  std::vector<std::function<void()>> wakes;
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
+    if (data && cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
+      VELOX_CHECK(
+          fetchReserved_, "CPU FETCH enqueue without receive reservation");
+      queue_->fetchBudget.settle(data->numBytes);
+      fetchReserved_ = false;
+      observedBytes_ += data->numBytes;
+      wakes = queue_->takeFetchWakesLocked();
+    }
     queue_->enqueueLocked(
         std::move(data), queuePromises, trace ? &row : nullptr);
   }
   if (trace) {
+    if (row[3] != 0) {
+      emptyWaitNs_ += row[4] - row[3];
+    }
     slotTrace_.add(row);
+  }
+  for (auto& wake : wakes) {
+    wake();
   }
   for (auto& promise : queuePromises) {
     promise.setValue();
@@ -561,10 +582,16 @@ void UcxCpuRowExchangeSource::sendHandshake() {
       "UCX worker address is too large: {} bytes",
       workerAddress.size());
 
-  auto handshakeReq = std::make_shared<std::vector<uint8_t>>(
-      sizeof(CpuRowHandshakeHeader) + workerAddress.size());
-
   CpuRowHandshakeHeader header{};
+  const auto flow = static_cast<uint8_t>(cpuRowFetchMode());
+  if (flow != 0) {
+    ++header.headerSize;
+  }
+  auto handshakeReq = std::make_shared<std::vector<uint8_t>>(
+      header.headerSize + workerAddress.size());
+  if (flow != 0) {
+    (*handshakeReq)[sizeof(header)] = flow;
+  }
   header.sourceWorkerAddressBytes = static_cast<uint32_t>(workerAddress.size());
   header.sourceHostIdHash = communicator_->getHostIdHash();
 
@@ -580,7 +607,7 @@ void UcxCpuRowExchangeSource::sendHandshake() {
   std::memcpy(handshakeReq->data(), &header, sizeof(header));
   if (!workerAddress.empty()) {
     std::memcpy(
-        handshakeReq->data() + sizeof(CpuRowHandshakeHeader),
+        handshakeReq->data() + header.headerSize,
         workerAddress.data(),
         workerAddress.size());
   }
@@ -780,6 +807,15 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   }
 
   handshakeAccepted_ = true;
+  if (response.fetchMode != static_cast<uint8_t>(cpuRowFetchMode())) {
+    // An older producer ignored the extension. It is READY-gated: abort it
+    // on the selected endpoint without ever starting normal data exchange.
+    queue_->setError("CPU FETCH mode was not echoed by the producer");
+    closeRequested_.store(true);
+    deliverEndMarker();
+    startAbortDrain();
+    return;
+  }
   // Both the bootstrap and same-host data paths are READY-gated. Post the
   // first metadata receive before sending this ACK so the producer can never
   // run ahead into UCX's unexpected-message queue.
@@ -944,17 +980,109 @@ void UcxCpuRowExchangeSource::processAbortDrain() {
   sendAbort();
 }
 
+bool UcxCpuRowExchangeSource::reserveFetch() {
+  if (cpuRowFetchMode() == CpuRowFetchMode::Legacy) {
+    return true;
+  }
+  std::lock_guard<std::mutex> l(queue_->mutex());
+  VELOX_CHECK(!fetchReserved_);
+  if (queue_->fetchBudget.acquire()) {
+    queue_->fetchWaiters.erase(this);
+    fetchReserved_ = true;
+    return true;
+  }
+  auto weak = weak_from_this();
+  if (queue_->fetchWaiters
+          .emplace(
+              this,
+              [weak] {
+                if (auto self = weak.lock()) {
+                  self->communicator_->addToWorkQueue(self);
+                }
+              })
+          .second) {
+    ++budgetParks_;
+  }
+  return false;
+}
+
+void UcxCpuRowExchangeSource::releaseFetch() {
+  if (cpuRowFetchMode() == CpuRowFetchMode::Legacy) {
+    return;
+  }
+  std::vector<std::function<void()>> wakes;
+  {
+    std::lock_guard<std::mutex> l(queue_->mutex());
+    queue_->fetchWaiters.erase(this);
+    if (fetchReserved_) {
+      queue_->fetchBudget.settle(0);
+      fetchReserved_ = false;
+      wakes = queue_->takeFetchWakesLocked();
+    }
+  }
+  for (auto& wake : wakes) {
+    wake();
+  }
+}
+
+void UcxCpuRowExchangeSource::sendFetch(uint32_t sequence) {
+  VELOX_CHECK(
+      fetchReserved_ && sequence == nextDeliverySequence_,
+      "CPU FETCH before previous enqueue");
+  if (fetchSend_ && !fetchSend_->isCompleted()) {
+    communicator_->deferRequestCleanup(std::move(fetchSend_));
+  }
+  auto grant = std::make_shared<CpuRowFetchGrant>();
+  grant->sequence = sequence;
+  auto weak = weak_from_this();
+  auto once = std::make_shared<CpuRowCallbackOnce>();
+  fetchSend_ =
+      endpointRef_->endpoint_
+          ->tagSendBuilder(
+              grant.get(),
+              sizeof(*grant),
+              ucxx::Tag{getCpuRowFetchTag(partitionKeyHash_)})
+          .pythonFuture(false)
+          .callbackFunction(
+              [weak, once](ucs_status_t status, std::shared_ptr<void>) {
+                if (once->tryClaim() && status != UCS_OK) {
+                  if (auto self = weak.lock()) {
+                    self->enqueueStateEvent(self, [raw = self.get(), status] {
+                      if (!raw->closed_.load()) {
+                        raw->queue_->setError(
+                            fmt::format(
+                                "CPU FETCH send failed: {}",
+                                ucs_status_string(status)));
+                        raw->close();
+                      }
+                    });
+                  }
+                }
+              })
+          .callbackData(grant)
+          .build();
+  ++fetchesSent_;
+}
+
 void UcxCpuRowExchangeSource::postReceiveWindow() {
   while (!atEnd_ && !closeRequested_.load(std::memory_order_acquire) &&
          !closed_.load(std::memory_order_acquire) &&
          inFlightSequences_.size() < kMaxInFlightBundles) {
-    if (!inFlightSequences_.empty() && pauseForBackpressureIfNeeded()) {
+    if ((cpuRowFetchMode() != CpuRowFetchMode::Legacy ||
+         !inFlightSequences_.empty()) &&
+        pauseForBackpressureIfNeeded()) {
       break;
     }
 
+    if (!reserveFetch()) {
+      break;
+    }
     auto sequenceNumber = nextMetadataSequence_++;
     inFlightSequences_.insert(sequenceNumber);
     getMetadata(sequenceNumber);
+    if (cpuRowFetchMode() == CpuRowFetchMode::Pull) {
+      sendFetch(sequenceNumber);
+    }
   }
 }
 
@@ -1085,6 +1213,11 @@ void UcxCpuRowExchangeSource::onMetadata(
   ptr->metadata = UcxCpuRowMetadataMsg::deserialize(metadataBuffer.data());
 
   if (ptr->metadata.atEnd) {
+    if (cpuRowFetchMode() != CpuRowFetchMode::Legacy &&
+        !ptr->metadata.remainingBytes.empty()) {
+      queue_->setError(
+          "CPU FETCH response exceeds grant or has invalid control; benchmark invalid");
+    }
     atEnd_ = true;
     endSequence_ = sequenceNumber;
     inFlightSequences_.erase(sequenceNumber);
@@ -1114,6 +1247,15 @@ void UcxCpuRowExchangeSource::onMetadata(
 void UcxCpuRowExchangeSource::startDataReceive(
     std::shared_ptr<DataAndMetadata> ptr) {
   VELOX_CHECK_NOT_NULL(ptr);
+  if (cpuRowFetchMode() != CpuRowFetchMode::Legacy &&
+      static_cast<uint64_t>(ptr->metadata.dataSizeBytes) >
+          CpuRowFetchBudget::kGrant) {
+    queue_->setError(
+        "CPU FETCH producer advertised more than the response allowance");
+    deliverEndMarker();
+    setState(ReceiverState::Done);
+    return;
+  }
   const size_t numFrames = ptr->metadata.frameSizes.size();
   VELOX_CHECK_GT(
       numFrames, 0, "Non-end metadata must carry at least one frame");
@@ -1293,6 +1435,14 @@ void UcxCpuRowExchangeSource::onData(
 void UcxCpuRowExchangeSource::drainCompletedData() {
   while (true) {
     if (atEnd_ && nextDeliverySequence_ == endSequence_) {
+      if (slotTrace_.on && cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
+        std::lock_guard<std::mutex> l(queue_->mutex());
+        LOG(INFO) << "VQ18_FETCH1 RX " << partitionKey_.taskId << " "
+                  << partitionKey_.destination << " " << taskId_ << " "
+                  << endSequence_ << " " << fetchesSent_ << " "
+                  << observedBytes_ << " " << emptyWaitNs_ << " "
+                  << queue_->fetchBudget.peak << " " << budgetParks_;
+      }
       slotTrace_.finish(endSequence_, [&](const std::string& line) {
         LOG(INFO) << "VQ18_SLOT1 RX " << partitionKey_.taskId << " "
                   << partitionKey_.destination << " " << taskId_ << " " << line;

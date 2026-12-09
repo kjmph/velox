@@ -264,6 +264,9 @@ void UcxCpuRowExchangeServer::close() {
     dataRequests_.clear();
 
     std::vector<std::shared_ptr<ucxx::Request>> receiveRequests;
+    if (fetchReceive_) {
+      receiveRequests.push_back(std::move(fetchReceive_));
+    }
     receiveRequests.reserve(
         (dataEndpointAckRequest_ ? 1 : 0) + (abortRequest_ ? 1 : 0));
     if (dataEndpointAckRequest_) {
@@ -455,6 +458,56 @@ void UcxCpuRowExchangeServer::onDataEndpointAck(
   setState(ServerState::ReadyToTransfer);
 }
 
+void UcxCpuRowExchangeServer::receiveFetch() {
+  auto grant = std::make_shared<CpuRowFetchGrant>();
+  grant->magic = 0; // a short/invalid record cannot look like a default grant
+  grant->maxBytes = 0;
+  auto once = std::make_shared<CpuRowCallbackOnce>();
+  auto weak = weak_from_this();
+  fetchReceive_ =
+      endpointRef_->endpoint_
+          ->tagRecvBuilder(
+              grant.get(),
+              sizeof(*grant),
+              ucxx::Tag{getCpuRowFetchTag(partitionKeyHash_)},
+              ucxx::TagMaskFull)
+          .pythonFuture(false)
+          .callbackFunction([weak, once](
+                                ucs_status_t status,
+                                std::shared_ptr<void> arg) {
+            if (!once->tryClaim()) {
+              return;
+            }
+            if (auto self = weak.lock()) {
+              self->enqueueStateEvent(
+                  self, [raw = self.get(), status, arg = std::move(arg)] {
+                    if (raw->closed_.load() || raw->abortRequested_.load()) {
+                      return;
+                    }
+                    auto grant =
+                        std::static_pointer_cast<CpuRowFetchGrant>(arg);
+                    if (status != UCS_OK ||
+                        !raw->fetchGate_.accept(*grant, raw->sequenceNumber_)) {
+                      LOG(ERROR) << "Invalid CPU FETCH for "
+                                 << raw->partitionKey_.toString();
+                      // Communicate a terminal protocol error, not a successful
+                      // empty result.
+                      raw->sendFinalMetadata(-1);
+                      return;
+                    }
+                    raw->fetchReceive_.reset();
+                    if (raw->readySinceNs_ != 0) {
+                      raw->grantWaitNs_ +=
+                          CpuRowSlotTrace::now() - raw->readySinceNs_;
+                      raw->readySinceNs_ = 0;
+                    }
+                  });
+            }
+          })
+          .callbackData(grant)
+          .build();
+}
+
 void UcxCpuRowExchangeServer::fillSendWindow() {
   if (closed_.load(std::memory_order_acquire) ||
       abortRequested_.load(std::memory_order_acquire) || finalMetadataSent_) {
@@ -465,7 +518,34 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
     if (abortRequested_.load(std::memory_order_acquire)) {
       return;
     }
+    const bool pull = cpuRowFetchMode() == CpuRowFetchMode::Pull;
+    if (pull && !fetchGate_.ready && !fetchReceive_) {
+      receiveFetch();
+    }
+    if (pull && !hasPendingData_ && !waitingForData_) {
+      // Observe producer readiness independently of the receiver. Keep at
+      // most one first chunk; do not block the producer on a network grant.
+      if (auto next = outputQueue_
+              ? outputQueue_->tryGetData(partitionKey_.destination)
+              : nullptr) {
+        pendingData_ = std::move(next);
+        hasPendingData_ = true;
+      } else {
+        requestData();
+        return;
+      }
+    }
+    if (pull && (!hasPendingData_ || !fetchGate_.ready)) {
+      if (slotTrace_.on && hasPendingData_ && pendingData_ && !readySinceNs_) {
+        readySinceNs_ = CpuRowSlotTrace::now();
+      }
+      return;
+    }
     if (hasPendingData_) {
+      if (pull) {
+        const bool hadGrant = fetchGate_.consume();
+        VELOX_CHECK(hadGrant, "CPU response without a FETCH");
+      }
       auto data = std::move(pendingData_);
       hasPendingData_ = false;
       if (!data) {
@@ -563,6 +643,13 @@ void UcxCpuRowExchangeServer::sendData(
     }
   }
   VELOX_CHECK_GT(chunks.size(), 0, "sendData requires a non-empty data bundle");
+  if (cpuRowFetchMode() != CpuRowFetchMode::Legacy &&
+      static_cast<uint64_t>(combinedBytes) > CpuRowFetchBudget::kGrant) {
+    // Never split, truncate or silently time a different bundle distribution.
+    // Both experimental arms fail before sending an oversized payload.
+    sendFinalMetadata(combinedBytes);
+    return;
+  }
   const uint32_t sequenceNumber = sequenceNumber_++;
 
   // Pack chunks into ~kFrameTargetBytes frames:
@@ -757,13 +844,19 @@ void UcxCpuRowExchangeServer::sendData(
   }
 }
 
-void UcxCpuRowExchangeServer::sendFinalMetadata() {
+void UcxCpuRowExchangeServer::sendFinalMetadata(int64_t oversizeBytes) {
   if (finalMetadataSent_) {
     return;
   }
 
   finalMetadataSent_ = true;
   const uint32_t sequenceNumber = sequenceNumber_++;
+  if (slotTrace_.on && cpuRowFetchMode() != CpuRowFetchMode::Legacy &&
+      !abortRequested_.load() && !oversizeBytes) {
+    LOG(INFO) << "VQ18_FETCH1 TX " << partitionKey_.taskId << " "
+              << partitionKey_.destination << " " << sequenceNumber << " "
+              << fetchGate_.accepted << " " << grantWaitNs_;
+  }
   slotTrace_.finish(sequenceNumber, [&](const std::string& line) {
     LOG(INFO) << "VQ18_SLOT1 TX " << partitionKey_.taskId << " "
               << partitionKey_.destination << " - " << line;
@@ -773,6 +866,9 @@ void UcxCpuRowExchangeServer::sendFinalMetadata() {
   metadataMsg.dataSizeBytes = 0;
   metadataMsg.remainingBytes = {};
   metadataMsg.atEnd = true;
+  if (oversizeBytes != 0) {
+    metadataMsg.remainingBytes = {oversizeBytes > 0 ? oversizeBytes : 1};
+  }
 
   auto [serializedMetadata, serMetaSize] = metadataMsg.serialize();
   uint64_t metadataTag = getMetadataTag(partitionKeyHash_, sequenceNumber);

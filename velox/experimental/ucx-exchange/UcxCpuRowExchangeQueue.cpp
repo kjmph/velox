@@ -105,9 +105,21 @@ bool UcxCpuRowExchangeQueue::registerBackpressuredSourceLocked(
 }
 
 std::vector<std::function<void()>>
+UcxCpuRowExchangeQueue::takeFetchWakesLocked() {
+  std::vector<std::function<void()>> result;
+  if (!fetchWaiters.empty() && fetchBudget.room()) {
+    for (auto& entry : fetchWaiters) {
+      result.push_back(std::move(entry.second));
+    }
+    fetchWaiters.clear();
+  }
+  return result;
+}
+
+std::vector<std::function<void()>>
 UcxCpuRowExchangeQueue::takeBackpressuredSourcesLocked(int32_t lowWaterMark) {
   VELOX_CHECK_GE(lowWaterMark, 0);
-  std::vector<std::function<void()>> callbacks;
+  auto callbacks = takeFetchWakesLocked();
   if (queue_.size() > lowWaterMark || backpressuredSources_.empty()) {
     return callbacks;
   }
@@ -145,6 +157,10 @@ UcxCpuRowReceivedPtr UcxCpuRowExchangeQueue::dequeueLocked(
 
   data = std::move(queue_.front());
   queue_.pop_front();
+  if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
+    VELOX_CHECK_GE(fetchBudget.queued, static_cast<uint64_t>(data->numBytes));
+    fetchBudget.queued -= data->numBytes;
+  }
   observeEmptyWaitLocked();
 
   return data;
@@ -160,6 +176,8 @@ void UcxCpuRowExchangeQueue::setError(std::string_view error) {
     error_ = error;
     atEnd_ = true;
     queue_.clear();
+    fetchBudget.queued = 0;
+    fetchWaiters.clear();
     promises = clearAllPromisesLocked();
   }
   clearPromises(promises);

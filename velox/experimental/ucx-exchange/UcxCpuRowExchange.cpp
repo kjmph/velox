@@ -216,6 +216,28 @@ RowVectorPtr UcxCpuRowExchange::getOutput() {
     add("lastToTouch", t->firstTouchNs - t->lastFrameNs, Unit::kNanos);
     add("touchToFirst", first - t->firstTouchNs, Unit::kNanos);
     add("lastToFirst", first - t->lastFrameNs, Unit::kNanos);
+    const auto& h = t->handoff;
+    if (h.enqueueNs) {
+      // Classification belongs to this enqueue, not to the driver that later
+      // took the payload. Selecting a promise is not an OS thread wakeup.
+      const auto key = fmt::format(
+          "veraHandoffV1.{}.{}.{}.",
+          t->peer,
+          h.waiters == 0 ? "noWaiter" : (h.selected == 0 ? "noWake" : "wake"),
+          h.queuedBefore == 0 ? "empty" : "buffered");
+      const auto put = [&](const char* name, int64_t value, Unit unit) {
+        s->addRuntimeStat(key + name, RuntimeCounter(value, unit));
+      };
+      put("bytes", bytes, Unit::kBytes);
+      put("consumers", h.consumers, Unit::kNone);
+      put("waiters", h.waiters, Unit::kNone);
+      put("selected", h.selected, Unit::kNone);
+      put("queuedBefore", h.queuedBefore, Unit::kNone);
+      put("frameToEnqueue", h.enqueueNs - t->lastFrameNs, Unit::kNanos);
+      put("enqueueToDequeue", h.dequeueNs - h.enqueueNs, Unit::kNanos);
+      put("dequeueToTouch", t->firstTouchNs - h.dequeueNs, Unit::kNanos);
+      put("inQueueOver1ms", h.dequeueNs - h.enqueueNs > 1000000, Unit::kNone);
+    }
   }
 
   // Update the running row-size estimate so subsequent batches size

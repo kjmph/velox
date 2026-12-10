@@ -50,10 +50,19 @@ void UcxCpuRowExchangeQueue::enqueueLocked(
     return;
   }
 
+  auto* observation =
+      traceWait_ && traceRow ? data->observation.get() : nullptr;
   if (traceWait_) {
     if (traceRow != nullptr) {
       (*traceRow)[3] = emptyWaitSince_;
       (*traceRow)[4] = CpuRowSlotTrace::now();
+      if (observation) {
+        auto& h = observation->handoff;
+        h.enqueueNs = (*traceRow)[4];
+        h.consumers = numberOfConsumers_;
+        h.waiters = promises_.size();
+        h.queuedBefore = queue_.size();
+      }
     }
     emptyWaitSince_ = 0;
   }
@@ -69,6 +78,10 @@ void UcxCpuRowExchangeQueue::enqueueLocked(
     auto it = promises_.begin();
     promises.push_back(std::move(it->second));
     promises_.erase(it);
+  }
+  if (observation) {
+    auto& h = observation->handoff;
+    h.selected = h.waiters - static_cast<int64_t>(promises_.size());
   }
 }
 
@@ -157,6 +170,9 @@ UcxCpuRowReceivedPtr UcxCpuRowExchangeQueue::dequeueLocked(
 
   data = std::move(queue_.front());
   queue_.pop_front();
+  if (data->observation && data->observation->handoff.enqueueNs) {
+    data->observation->handoff.dequeueNs = CpuRowBundleObservation::now();
+  }
   if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
     VELOX_CHECK_GE(fetchBudget.queued, static_cast<uint64_t>(data->numBytes));
     fetchBudget.queued -= data->numBytes;

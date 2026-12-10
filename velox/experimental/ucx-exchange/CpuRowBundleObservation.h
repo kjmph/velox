@@ -31,6 +31,16 @@ struct CpuRowBundleObservation {
   int64_t postNs;
   int64_t lastFrameNs;
   int64_t firstTouchNs{0};
+  // Only populated when the existing Q18 slot and bundle probes are both on.
+  // This object follows the payload through the local queue; never on the wire.
+  struct Handoff {
+    int64_t enqueueNs{0};
+    int64_t dequeueNs{0};
+    int64_t consumers{0};
+    int64_t waiters{0};
+    int64_t selected{0};
+    int64_t queuedBefore{0};
+  } handoff{};
 
   static bool enabled() {
     static const bool enabled = [] {

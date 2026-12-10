@@ -1178,6 +1178,55 @@ TEST_F(UcxCpuRowOutputQueueTest, slotTraceNeedsBothEmptyQueueAndWaitingDriver) {
   }
 }
 
+TEST_F(UcxCpuRowOutputQueueTest, handoffObservesWithoutChangingWakeSelection) {
+  UcxCpuRowExchangeQueue queue(2, true);
+  std::vector<ContinuePromise> wakes;
+  ContinuePromise stale = ContinuePromise::makeEmpty();
+  ContinueFuture parked;
+  CpuRowSlotTrace::Row row{};
+  bool end = false;
+  auto observed = [&]() {
+    auto p = makePayload("bundle");
+    p->observation = std::make_unique<CpuRowBundleObservation>();
+    return p;
+  };
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex());
+    queue.enqueueLocked(makePayload("first"), wakes);
+    auto busy = queue.dequeueLocked(0, &end, &parked, &stale);
+    ASSERT_NE(busy, nullptr); // Driver 0 still owns the first bundle.
+    ASSERT_EQ(queue.dequeueLocked(1, &end, &parked, &stale), nullptr);
+    queue.enqueueLocked(observed(), wakes, &row);
+    EXPECT_TRUE(wakes.empty()); // Not parked is not the same as ready for work.
+    queue.enqueueLocked(observed(), wakes, &row);
+    EXPECT_EQ(wakes.size(), 1);
+    auto a = queue.dequeueLocked(0, &end, &parked, &stale);
+    auto b = queue.dequeueLocked(0, &end, &parked, &stale);
+    ASSERT_TRUE(a && b);
+    const auto& x = a->observation->handoff;
+    const auto& y = b->observation->handoff;
+    EXPECT_EQ(x.consumers, 2);
+    EXPECT_EQ(x.waiters, 1);
+    EXPECT_EQ(x.selected, 0);
+    EXPECT_EQ(x.queuedBefore, 0);
+    EXPECT_EQ(y.waiters, 1);
+    EXPECT_EQ(y.selected, 1);
+    EXPECT_EQ(y.queuedBefore, 1);
+    EXPECT_GT(x.enqueueNs, 0);
+    EXPECT_GE(y.enqueueNs, x.enqueueNs);
+    EXPECT_GE(x.dequeueNs, y.enqueueNs);
+    EXPECT_GE(y.dequeueNs, x.dequeueNs);
+    queue.enqueueLocked(observed(), wakes); // Slot trace off for this payload.
+    auto off = queue.dequeueLocked(0, &end, &parked, &stale);
+    ASSERT_NE(off, nullptr);
+    EXPECT_EQ(off->observation->handoff.enqueueNs, 0);
+    EXPECT_EQ(off->observation->handoff.dequeueNs, 0);
+  }
+  for (auto& w : wakes) {
+    w.setValue();
+  }
+}
+
 TEST_F(
     UcxCpuRowOutputQueueTest,
     registerFirstBackpressureWakeIsLinearizedWithDrain) {

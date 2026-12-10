@@ -34,6 +34,8 @@
 
 namespace facebook::velox::ucx_exchange {
 
+struct CpuDispatchProbe;
+
 struct HostPort {
   std::string hostname;
   uint16_t port = 0;
@@ -270,7 +272,11 @@ class Communicator {
 
   // The work queue for communication elements that need to do things on
   // the communicator thread.
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+  WorkQueue<CommElement, true> workQueue_;
+#else
   WorkQueue<CommElement> workQueue_;
+#endif
 
   // Protects endpoints_ and workerAddressEndpoints_. Never hold this mutex
   // while waiting for UCXX progress: listener callbacks also update these
@@ -321,7 +327,7 @@ class Communicator {
   void drainRequestsForShutdown();
 
   // Primary-thread work dispatch.
-  void drainWorkQueue();
+  void drainWorkQueue(CpuDispatchProbe* probe = nullptr);
 
   // Heartbeat state for diagnostic logging.
   std::chrono::steady_clock::time_point lastHeartbeat_{

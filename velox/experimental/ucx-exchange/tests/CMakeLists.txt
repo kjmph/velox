@@ -53,6 +53,7 @@ endif()
 
 add_executable(
   ucx_cpu_row_completion_tracker_test
+  CpuDispatchProbeTest.cpp
   CpuRowFrameCompletionTrackerTest.cpp
   CpuRowPayloadCopyTest.cpp
   ../CpuRowFrameCompletionTracker.cpp

@@ -15,12 +15,28 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 
-template <typename T>
+template <typename T, bool WithReadyTime = false>
 class WorkQueue {
+  struct Stamped {
+    std::shared_ptr<T> item;
+    uint64_t readyNs;
+  };
+  using Entry = std::conditional_t<WithReadyTime, Stamped, std::shared_ptr<T>>;
+  static std::shared_ptr<T>& pointer(Entry& entry) {
+    if constexpr (WithReadyTime) {
+      return entry.item;
+    } else {
+      return entry;
+    }
+  }
+
  public:
   WorkQueue() = default;
   ~WorkQueue() = default;
@@ -30,12 +46,25 @@ class WorkQueue {
   WorkQueue& operator=(const WorkQueue&) = delete;
 
   // push never blocks. Returns false after stopAccepting() has closed intake.
-  bool push(std::shared_ptr<T> item) {
+  bool push(
+      std::shared_ptr<T> item,
+      uint64_t originalReady = 0,
+      uint64_t (*stampNow)() = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!accepting_) {
       return false;
     }
-    queue_.emplace_back(std::move(item));
+    if constexpr (WithReadyTime) {
+      auto& entry =
+          queue_.emplace_back(Stamped{std::move(item), originalReady});
+      // Published under the same mutex as the FIFO entry. A try-lock requeue
+      // carries its original time; coalesced submissions never touch it.
+      if (stampNow) {
+        entry.readyNs = stampNow();
+      }
+    } else {
+      queue_.emplace_back(std::move(item));
+    }
     return true;
   }
 
@@ -47,13 +76,21 @@ class WorkQueue {
   }
 
   // pop never blocks; returns nullptr if empty
-  std::shared_ptr<T> pop() {
+  std::shared_ptr<T> pop(uint64_t* readyNs = nullptr, size_t* depth = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (queue_.empty()) {
       return nullptr;
     }
 
-    auto item = std::move(queue_.front());
+    if constexpr (WithReadyTime) {
+      if (readyNs) {
+        *readyNs = queue_.front().readyNs;
+      }
+      if (depth) {
+        *depth = queue_.size();
+      }
+    }
+    auto item = std::move(pointer(queue_.front()));
     queue_.pop_front();
     return item;
   }
@@ -63,7 +100,7 @@ class WorkQueue {
     bool erased = false;
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = queue_.begin(); it != queue_.end();) {
-      if (*it != item) {
+      if (pointer(*it) != item) {
         ++it;
         continue;
       }
@@ -86,6 +123,6 @@ class WorkQueue {
 
  private:
   mutable std::mutex mutex_;
-  std::list<std::shared_ptr<T>> queue_;
+  std::list<Entry> queue_;
   bool accepting_{true};
 };

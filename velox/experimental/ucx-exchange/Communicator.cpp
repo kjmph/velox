@@ -40,6 +40,7 @@
 #include "UcxExchangeModules.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuDispatchProbe.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowAcceptor.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -107,6 +108,16 @@ int maxWorkItemsPerDrain() {
   static const int value =
       readIntEnv("VELOX_UCX_MAX_WORK_ITEMS_PER_DRAIN", 256, 1, 1 << 20);
   return value;
+}
+
+bool dispatchProbeEnabled() {
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+  static const bool enabled =
+      readBoolEnv("VELOX_UCX_CPU_DISPATCH_PROBE", false);
+  return enabled;
+#else
+  return false;
+#endif
 }
 
 bool isSharedMemoryTransport(std::string_view transport) {
@@ -472,10 +483,35 @@ void Communicator::run() {
   promise_.setValue();
 
   VLOG(3) << "Communicator running.";
+  CpuDispatchProbe counts;
+  auto* probe = dispatchProbeEnabled() ? &counts : nullptr;
+  uint64_t seq = 0;
+  uint64_t binStart = probe ? CpuDispatchProbe::nowNs() : 0;
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+  if (std::getenv("VELOX_UCX_CPU_DISPATCH_PROBE")) {
+    LOG(INFO) << "VQ18_DISPATCH_V1 start " << ::getpid() << ' '
+              << ::syscall(SYS_gettid) << ' ' << int(probe != nullptr) << ' '
+              << int(!blockingMode) << ' ' << maxWorkItemsPerDrain();
+  }
+#endif
   while (running_) {
     try {
       // Periodic heartbeat for diagnostic logging.
       auto now = std::chrono::steady_clock::now();
+      if (probe) {
+        const uint64_t end =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now.time_since_epoch())
+                .count();
+        if (end - binStart >= 250000000) {
+          std::ostringstream row;
+          probe->write(row);
+          LOG(INFO) << "VQ18_DISPATCH_V1 bin " << ::getpid() << ' ' << ++seq
+                    << ' ' << binStart << ' ' << end << ' ' << row.str();
+          counts = {};
+          binStart = end;
+        }
+      }
       if (now - lastHeartbeat_ >= std::chrono::seconds(5)) {
         size_t numElements;
 
@@ -561,7 +597,7 @@ void Communicator::run() {
 
       // Drain primary-thread work. The UCXX progress thread is the only
       // thread that progresses the worker.
-      drainWorkQueue();
+      drainWorkQueue(probe);
 
       // Clean up deferred requests that UCX has fully processed.
       // These are cancelled requests whose GPU buffers needed to stay
@@ -644,7 +680,10 @@ bool Communicator::addToWorkQueue(std::shared_ptr<CommElement> comms) {
     return true;
   }
   try {
-    if (!workQueue_.push(comms)) {
+    if (!workQueue_.push(
+            comms,
+            0,
+            dispatchProbeEnabled() ? &CpuDispatchProbe::nowNs : nullptr)) {
       comms->clearQueued();
       return false;
     }
@@ -1071,19 +1110,25 @@ void Communicator::drainRequestsForShutdown() {
                << " incomplete UCXX request(s) after the drain timeout";
 }
 
-void Communicator::drainWorkQueue() {
+void Communicator::drainWorkQueue(CpuDispatchProbe* probe) {
   // Primary-thread work dispatch. The UCXX progress thread does not run
   // CommElement::process(). Keep the try-lock path because close() can
   // still race from driver / endpoint-cleanup paths.
-  std::vector<std::shared_ptr<CommElement>> deferred;
+  std::vector<std::pair<std::shared_ptr<CommElement>, uint64_t>> deferred;
   bool anyProcessed = false;
   int poppedItems = 0;
   while (poppedItems < maxWorkItemsPerDrain()) {
-    auto comms = workQueue_.pop();
+    uint64_t ready = 0;
+    size_t depth = 0;
+    auto comms =
+        workQueue_.pop(probe ? &ready : nullptr, probe ? &depth : nullptr);
     if (!comms) {
       break;
     }
     ++poppedItems;
+    if (probe) {
+      probe->pop(depth);
+    }
 
     if (shutdownDraining_.load(std::memory_order_acquire) &&
         !comms->supportsCommunicatorShutdownDrain()) {
@@ -1094,16 +1139,23 @@ void Communicator::drainWorkQueue() {
     std::unique_lock<std::recursive_mutex> lock(
         comms->processMutex_, std::try_to_lock);
     if (!lock.owns_lock()) {
-      deferred.push_back(std::move(comms));
+      deferred.emplace_back(std::move(comms), ready);
       continue;
     }
     comms->clearQueued();
+    const auto start = probe ? CpuDispatchProbe::nowNs() : 0;
     comms->process();
+    if (probe) {
+      probe->process(ready, start, CpuDispatchProbe::nowNs());
+    }
     workItemsProcessed_.fetch_add(1, std::memory_order_relaxed);
     anyProcessed = true;
   }
-  for (auto& c : deferred) {
-    workQueue_.push(std::move(c));
+  if (probe) {
+    probe->drain(poppedItems, deferred.size(), maxWorkItemsPerDrain());
+  }
+  for (auto& [c, ready] : deferred) {
+    workQueue_.push(std::move(c), ready);
   }
   // If the only thing we did this round was push deferred items back,
   // yield rather than spin; the lock-holder's progress (or another

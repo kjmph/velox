@@ -34,10 +34,16 @@ using UcxCpuRowReceivedPtr = std::unique_ptr<UcxCpuRowPayload>;
 
 class UcxCpuRowExchangeQueue {
  public:
+  enum class WakePolicy { kBacklog, kOne };
+  static WakePolicy configuredWakePolicy();
+
   explicit UcxCpuRowExchangeQueue(
       int32_t numberOfConsumers,
-      bool traceWait = false)
-      : numberOfConsumers_{numberOfConsumers}, traceWait_(traceWait) {
+      bool traceWait = false,
+      WakePolicy wakePolicy = configuredWakePolicy())
+      : numberOfConsumers_{numberOfConsumers},
+        traceWait_(traceWait),
+        wakePolicy_(wakePolicy) {
     VELOX_CHECK_GE(numberOfConsumers, 1);
   }
 
@@ -55,8 +61,9 @@ class UcxCpuRowExchangeQueue {
 
   /// Enqueues `data`. If `data` is nullptr, signals one source completed;
   /// when the last source finishes, all waiting consumer promises are
-  /// returned in `promises`. Otherwise, wakes one waiting consumer (if
-  /// any) and returns its promise.
+  /// returned in `promises`. For data, kBacklog selects waiters only for
+  /// unassigned bundles; kOne selects one parked consumer per arrival.
+  /// The caller fulfills the returned promises after releasing the mutex.
   void enqueueLocked(
       UcxCpuRowReceivedPtr&& data,
       std::vector<ContinuePromise>& promises,
@@ -170,6 +177,7 @@ class UcxCpuRowExchangeQueue {
 
   const int32_t numberOfConsumers_;
   const bool traceWait_;
+  const WakePolicy wakePolicy_;
   int64_t emptyWaitSince_{0}; // protected by mutex_; excludes EOS-only tail
   void observeEmptyWaitLocked() {
     if (traceWait_ && emptyWaitSince_ == 0 && queue_.empty() &&

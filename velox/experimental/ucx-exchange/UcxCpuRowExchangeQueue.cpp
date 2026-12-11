@@ -15,7 +15,33 @@
  */
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchangeQueue.h"
 
+#include <cstdlib>
+#include <string_view>
+
+#include <glog/logging.h>
+
 namespace facebook::velox::ucx_exchange {
+
+UcxCpuRowExchangeQueue::WakePolicy
+UcxCpuRowExchangeQueue::configuredWakePolicy() {
+  static const auto policy = [] {
+    const char* value = std::getenv("VELOX_UCX_CPU_WAKE_POLICY");
+    if (value == nullptr) {
+      return WakePolicy::kBacklog;
+    }
+    std::string_view name(value);
+    constexpr std::string_view whitespace = " \t\n\r\f\v";
+    const auto first = name.find_first_not_of(whitespace);
+    VELOX_USER_CHECK(first != name.npos, "Empty VELOX_UCX_CPU_WAKE_POLICY");
+    name = name.substr(first, name.find_last_not_of(whitespace) - first + 1);
+    VELOX_USER_CHECK(
+        name == "backlog" || name == "one",
+        "Expected VELOX_UCX_CPU_WAKE_POLICY=backlog or one");
+    LOG(INFO) << "UCX_CPU_ROW_WAKE_POLICY " << name;
+    return name == "one" ? WakePolicy::kOne : WakePolicy::kBacklog;
+  }();
+  return policy;
+}
 
 void UcxCpuRowExchangeQueue::noMoreSources() {
   std::vector<ContinuePromise> promises;
@@ -70,14 +96,18 @@ void UcxCpuRowExchangeQueue::enqueueLocked(
 
   while (!promises_.empty()) {
     VELOX_CHECK_LE(promises_.size(), numberOfConsumers_);
-    const int32_t unblockedConsumers = numberOfConsumers_ - promises_.size();
-    const int64_t unassignedPayloads = queue_.size() - unblockedConsumers;
-    if (unassignedPayloads <= 0) {
-      break;
+    if (wakePolicy_ == WakePolicy::kBacklog) {
+      const int32_t unblockedConsumers = numberOfConsumers_ - promises_.size();
+      if (static_cast<int64_t>(queue_.size()) <= unblockedConsumers) {
+        break;
+      }
     }
     auto it = promises_.begin();
     promises.push_back(std::move(it->second));
     promises_.erase(it);
+    if (wakePolicy_ == WakePolicy::kOne) {
+      break;
+    }
   }
   if (observation) {
     auto& h = observation->handoff;

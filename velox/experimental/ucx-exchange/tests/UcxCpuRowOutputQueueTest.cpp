@@ -1179,7 +1179,8 @@ TEST_F(UcxCpuRowOutputQueueTest, slotTraceNeedsBothEmptyQueueAndWaitingDriver) {
 }
 
 TEST_F(UcxCpuRowOutputQueueTest, handoffObservesWithoutChangingWakeSelection) {
-  UcxCpuRowExchangeQueue queue(2, true);
+  UcxCpuRowExchangeQueue queue(
+      2, true, UcxCpuRowExchangeQueue::WakePolicy::kBacklog);
   std::vector<ContinuePromise> wakes;
   ContinuePromise stale = ContinuePromise::makeEmpty();
   ContinueFuture parked;
@@ -1221,6 +1222,68 @@ TEST_F(UcxCpuRowOutputQueueTest, handoffObservesWithoutChangingWakeSelection) {
     ASSERT_NE(off, nullptr);
     EXPECT_EQ(off->observation->handoff.enqueueNs, 0);
     EXPECT_EQ(off->observation->handoff.dequeueNs, 0);
+  }
+  for (auto& w : wakes) {
+    w.setValue();
+  }
+}
+
+TEST_F(UcxCpuRowOutputQueueTest, wakeOnePerArrival) {
+  using Policy = UcxCpuRowExchangeQueue::WakePolicy;
+  for (auto policy : {Policy::kBacklog, Policy::kOne}) {
+    UcxCpuRowExchangeQueue queue(4, true, policy);
+    std::vector<ContinuePromise> wakes;
+    ContinuePromise stale = ContinuePromise::makeEmpty();
+    ContinueFuture parked[3];
+    bool end = false;
+    CpuRowSlotTrace::Row row{};
+    {
+      std::lock_guard<std::mutex> lock(queue.mutex());
+      // Three parked drivers and one unparked driver, no intervening dequeues.
+      for (int id = 0; id < 3; ++id) {
+        EXPECT_EQ(queue.dequeueLocked(id, &end, &parked[id], &stale), nullptr);
+      }
+      for (int i = 0; i < 4; ++i) {
+        auto payload = makePayload("bundle");
+        payload->observation = std::make_unique<CpuRowBundleObservation>();
+        auto& h = payload->observation->handoff;
+        const auto before = wakes.size();
+        queue.enqueueLocked(std::move(payload), wakes, &row);
+        const int selected = policy == Policy::kOne ? i < 3 : i > 0;
+        EXPECT_EQ(wakes.size(), before + selected);
+        EXPECT_EQ(h.queuedBefore, i);
+        EXPECT_EQ(h.waiters, 3 - static_cast<int>(before));
+        EXPECT_EQ(h.selected, selected);
+      }
+    }
+    for (auto& w : wakes) {
+      w.setValue();
+    }
+  }
+}
+
+TEST_F(UcxCpuRowOutputQueueTest, wakeOneDoesNotChangeEos) {
+  UcxCpuRowExchangeQueue queue(
+      3, false, UcxCpuRowExchangeQueue::WakePolicy::kOne);
+  std::vector<ContinuePromise> wakes;
+  ContinuePromise stale = ContinuePromise::makeEmpty();
+  ContinueFuture parked[3];
+  bool end = false;
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex());
+    queue.addSourceLocked();
+    queue.addSourceLocked();
+    for (int id = 0; id < 3; ++id) {
+      EXPECT_EQ(queue.dequeueLocked(id, &end, &parked[id], &stale), nullptr);
+    }
+  }
+  queue.noMoreSources();
+  {
+    std::lock_guard<std::mutex> lock(queue.mutex());
+    queue.enqueueLocked(nullptr, wakes);
+    EXPECT_TRUE(wakes.empty());
+    queue.enqueueLocked(nullptr, wakes);
+    EXPECT_EQ(wakes.size(), 3);
   }
   for (auto& w : wakes) {
     w.setValue();

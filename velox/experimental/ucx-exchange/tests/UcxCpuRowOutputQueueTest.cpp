@@ -27,6 +27,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/core/QueryCtx.h"
+#include "velox/experimental/ucx-exchange/UcxCpuRowExchange.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowOutputQueueManager.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowPartitionedOutput.h"
@@ -261,6 +262,56 @@ TEST(CpuRowAbortProtocolTest, usesPartitionScopedControlTag) {
   EXPECT_EQ(abort.magic, kCpuRowAbortMagic);
   EXPECT_EQ(abort.version, kCpuRowAbortVersion);
   EXPECT_EQ(abort.headerSize, sizeof(CpuRowAbortHeader));
+}
+
+TEST_F(UcxCpuRowOutputQueueTest, outputSlicesPreserveRowsAndRetainBuffers) {
+  for (const vector_size_t limit : {32768, 65536}) {
+    CpuRowOutputSlices slices;
+    const vector_size_t size = 2 * limit + 1;
+    auto child =
+        BaseVector::create<FlatVector<int64_t>>(BIGINT(), size, pool_.get());
+    for (vector_size_t i = 0; i < size; ++i) {
+      child->set(i, i);
+    }
+    child->setNull(limit, true);
+    auto batch = std::make_shared<RowVector>(
+        pool_.get(),
+        ROW({"c0"}, {BIGINT()}),
+        nullptr,
+        size,
+        std::vector<VectorPtr>{child});
+    child.reset();
+    EXPECT_EQ(slices.start(batch, 0), batch);
+    EXPECT_EQ(slices.start(batch, size), batch);
+    EXPECT_FALSE(slices.pending());
+    auto a = slices.start(std::move(batch), limit);
+    ASSERT_TRUE(slices.pending());
+    auto b = slices.next();
+    ASSERT_TRUE(slices.pending());
+    auto c = slices.next();
+    EXPECT_FALSE(slices.pending());
+    ASSERT_EQ(a->size(), limit);
+    ASSERT_EQ(b->size(), limit);
+    ASSERT_EQ(c->size(), 1);
+    vector_size_t index = 0;
+    for (const auto& view : {a, b, c}) {
+      const auto* values = view->childAt(0)->as<FlatVector<int64_t>>();
+      ASSERT_NE(values, nullptr);
+      for (vector_size_t i = 0; i < view->size(); ++i, ++index) {
+        if (index == limit) {
+          EXPECT_TRUE(values->isNullAt(i));
+        } else {
+          EXPECT_EQ(values->valueAt(i), index);
+        }
+      }
+    }
+    ASSERT_EQ(index, size);
+    // Early close must discard any remaining slices.
+    slices.start(a, limit / 2);
+    ASSERT_TRUE(slices.pending());
+    slices.clear();
+    EXPECT_FALSE(slices.pending());
+  }
 }
 
 TEST_F(UcxCpuRowOutputQueueTest, exportedPageRetainsReleaseOwner) {

@@ -15,15 +15,42 @@
  */
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchange.h"
 #include <fmt/format.h>
+#include <glog/logging.h>
 #include "velox/common/Casts.h"
 #include "velox/exec/OperatorUtils.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 using facebook::velox::exec::PrestoSerializedPage;
 using facebook::velox::exec::RemoteConnectorSplit;
 
 namespace facebook::velox::ucx_exchange {
+
+namespace {
+// Unset: original path. Explicit 0: unsliced control with the same bundle
+// counter as both treatments. Cache and acknowledge once per worker.
+vector_size_t configuredMaxOutputRows() {
+  static const vector_size_t limit = []() -> vector_size_t {
+    const char* raw = std::getenv("VELOX_UCX_CPU_OUTPUT_ROWS");
+    if (!raw) {
+      return -1;
+    }
+    std::string_view value(raw);
+    constexpr std::string_view whitespace = " \t\n\r\f\v";
+    const auto first = value.find_first_not_of(whitespace);
+    VELOX_USER_CHECK(first != value.npos, "Empty VELOX_UCX_CPU_OUTPUT_ROWS");
+    value = value.substr(first, value.find_last_not_of(whitespace) - first + 1);
+    VELOX_USER_CHECK(
+        value == "0" || value == "32768" || value == "65536",
+        "Expected VELOX_UCX_CPU_OUTPUT_ROWS=0, 32768 or 65536");
+    LOG(INFO) << "UCX_CPU_ROW_OUTPUT_LIMIT " << value;
+    return value == "0" ? 0 : (value == "32768" ? 32768 : 65536);
+  }();
+  return limit;
+}
+} // namespace
 
 UcxCpuRowExchange::UcxCpuRowExchange(
     int32_t operatorId,
@@ -50,7 +77,8 @@ UcxCpuRowExchange::UcxCpuRowExchange(
           operatorCtx_->driverCtx()
               ->queryConfig()
               .minShuffleCompressionPageSizeBytes())},
-      driverId_{driverCtx->driverId} {
+      driverId_{driverCtx->driverId},
+      maxOutputRows_{configuredMaxOutputRows()} {
   VELOX_CHECK_NOT_NULL(exchangeClient, "CPU UCX requires a Task-owned client");
   exchangeClient_ = std::move(exchangeClient);
   // Task forwards remote producers to the shared client. One operator per
@@ -97,7 +125,7 @@ void UcxCpuRowExchange::getSplits(ContinueFuture* future) {
 }
 
 BlockingReason UcxCpuRowExchange::isBlocked(ContinueFuture* future) {
-  if (currentReceived_ || atEnd_) {
+  if (slices_.pending() || currentReceived_ || atEnd_) {
     return BlockingReason::kNotBlocked;
   }
 
@@ -134,10 +162,13 @@ BlockingReason UcxCpuRowExchange::isBlocked(ContinueFuture* future) {
 }
 
 bool UcxCpuRowExchange::isFinished() {
-  return atEnd_ && !currentReceived_;
+  return atEnd_ && !currentReceived_ && !slices_.pending();
 }
 
 RowVectorPtr UcxCpuRowExchange::getOutput() {
+  if (slices_.pending()) {
+    return slices_.next();
+  }
   if (!currentReceived_) {
     return nullptr;
   }
@@ -268,13 +299,20 @@ RowVectorPtr UcxCpuRowExchange::getOutput() {
     lockedStats->rawInputPositions += out->size();
     lockedStats->addInputVector(out->estimateFlatSize(), out->size());
   }
-  return out;
+  // Keep the original deserialize loop, row-size estimate and input counters.
+  // Driver counts output vectors separately, once for each returned slice.
+  return slices_.start(std::move(out), maxOutputRows_);
 }
 
 void UcxCpuRowExchange::recordInputStats(
     uint64_t rawInputBytes,
     const RowVectorPtr& result) {
   auto lockedStats = stats_.wlock();
+  if (maxOutputRows_ >= 0) {
+    // Called exactly once per nonempty received bundle, not per slice.
+    lockedStats->addRuntimeStat(
+        "veraVectorBundles", RuntimeCounter(1, RuntimeCounter::Unit::kNone));
+  }
   lockedStats->rawInputBytes += rawInputBytes;
   lockedStats->rawInputPositions += result->size();
   lockedStats->addInputVector(result->estimateFlatSize(), result->size());
@@ -285,6 +323,7 @@ void UcxCpuRowExchange::close() {
     return;
   }
   closed_ = true;
+  slices_.clear();
   SourceOperator::close();
   currentStream_.reset();
   currentPage_.reset();

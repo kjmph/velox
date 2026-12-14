@@ -16,6 +16,7 @@
 #pragma once
 
 #include <ucxx/api.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuProgress.h"
 #include "velox/experimental/ucx-exchange/WorkQueue.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -172,7 +174,15 @@ class Communicator {
   /// request cancellation for tag receives, and UCXX AM cancellation does not
   /// cancel the underlying wire operation.
   void deferTagReceiveCancellation(
-      std::vector<std::shared_ptr<ucxx::Request>> requests);
+      std::vector<std::shared_ptr<ucxx::Request>> requests,
+      size_t progressLane = 0);
+
+  const CpuProgressLayout& progressLayout() const {
+    return progressLayout_;
+  }
+  bool progressReady() const {
+    return lifecycle_.published() && lifecycle_.running();
+  }
 
   /// Returns true after run() has left its service loop and begun closing
   /// communication elements and draining request cancellation.
@@ -217,6 +227,8 @@ class Communicator {
       ucp_ep_h handle);
 
  private:
+  friend struct CpuProgressTestAccess;
+  void runImpl();
   Communicator() =
       default; // Private constructor to prevent direct instantiation
   // delete some methods to make the Communicator a singleton.
@@ -224,7 +236,7 @@ class Communicator {
   Communicator& operator=(const Communicator&) = delete; // Prevent assignment
 
   // Invoked when a client connects to the listener.
-  void listenerCallback(ucp_conn_request_h conn_request);
+  void listenerCallback(ucp_conn_request_h conn_request, size_t index);
 
   // Wrapper to map the C-style callback to the listener method.
   static void cStyleListenerCallback(
@@ -234,9 +246,17 @@ class Communicator {
   static std::once_flag onceFlag; // Flag for thread-safe initialization
   static std::shared_ptr<Communicator> instancePtr_;
 
-  std::shared_ptr<ucxx::Context> context_;
-  std::shared_ptr<ucxx::Worker> worker_;
-  std::shared_ptr<ucxx::Listener> listener_;
+  struct ProgressLane {
+    Communicator* owner{nullptr};
+    size_t index{0};
+    std::shared_ptr<ucxx::Context> context;
+    std::shared_ptr<ucxx::Worker> worker;
+    std::shared_ptr<ucxx::Listener> listener;
+  };
+  CpuProgressLayout progressLayout_;
+  CpuProgressLifecycle lifecycle_;
+  // Fixed storage: listener and thread callbacks retain addresses of lanes.
+  std::array<ProgressLane, CpuProgressLayout::kMaxWorkers> lanes_;
   // The UCX worker address is immutable after worker creation. Cache it while
   // starting the communicator so every CPU exchange handshake does not have
   // to schedule another callback on the UCXX progress thread.
@@ -244,8 +264,6 @@ class Communicator {
   std::string workerAddress_;
   uint16_t port_;
   std::string coordinatorURL_;
-  std::atomic<bool> running_{false};
-  std::atomic<bool> runStarted_{false};
   Acceptor acceptor_;
   ContinuePromise promise_{"Communicator::run"};
 
@@ -291,7 +309,7 @@ class Communicator {
   std::map<std::string, std::shared_ptr<EndpointRef>> workerAddressEndpoints_;
 
   // Signals the UCXX worker to wake up from blocking progress mode.
-  // Thread-safe. No-op if worker_ is null or if not in blocking progress mode.
+  // Thread-safe. No-op outside the published lifetime or in polling mode.
   void signalWorker();
 
   // A random unique identifier for this Communicator instance (process).
@@ -319,8 +337,6 @@ class Communicator {
   // cancellation callback is queued behind its requests on UCXX's delayed
   // request-submission FIFO. Shutdown closes this intake before crossing the
   // final progress barriers.
-  std::mutex requestCancellationIntakeMutex_;
-  bool requestCancellationIntakeClosed_{false};
   std::atomic<bool> shutdownDraining_{false};
 
   void sweepDeferredRequests();

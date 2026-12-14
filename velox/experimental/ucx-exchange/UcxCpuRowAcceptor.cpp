@@ -33,6 +33,7 @@ struct ParsedCpuHandshake {
   std::string_view sourceWorkerAddress;
   uint32_t sourceHostIdHash{0};
   uint8_t fetchMode{0};
+  uint8_t progress{0};
 };
 
 ParsedCpuHandshake parseCpuHandshake(ucxx::Buffer& buffer) {
@@ -89,8 +90,11 @@ ParsedCpuHandshake parseCpuHandshake(ucxx::Buffer& buffer) {
       header.handshake,
       std::string_view(address, header.sourceWorkerAddressBytes),
       header.sourceHostIdHash,
-      header.headerSize == sizeof(header) + 1
+      header.headerSize >= sizeof(header) + 1
           ? reinterpret_cast<const uint8_t*>(buffer.data())[sizeof(header)]
+          : uint8_t{0},
+      header.headerSize == sizeof(header) + 2
+          ? reinterpret_cast<const uint8_t*>(buffer.data())[sizeof(header) + 1]
           : uint8_t{0}};
 }
 
@@ -98,7 +102,8 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
     CpuRowHandshakeResponseStatus status,
     CpuRowDataEndpointMode dataEndpointMode,
     std::string_view serverWorkerAddress,
-    uint32_t serverHostIdHash) {
+    uint32_t serverHostIdHash,
+    uint8_t progress) {
   VELOX_CHECK_LE(
       serverWorkerAddress.size(),
       kMaxCpuRowWorkerAddressBytes,
@@ -111,6 +116,7 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
   CpuRowHandshakeResponseHeader header;
   header.status = status;
   header.reserved[0] = cpuRowFetchWireMode();
+  header.reserved[1] = progress;
   header.dataEndpointMode = dataEndpointMode;
   header.serverWorkerAddressBytes =
       static_cast<uint32_t>(serverWorkerAddress.size());
@@ -181,7 +187,11 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   const bool hasWorkerAddress = !parsedHandshake.sourceWorkerAddress.empty();
   const bool sameHost = communicator->hasSameHostTransportIdentity(
       parsedHandshake.sourceHostIdHash);
-  if (hasWorkerAddress && sameHost) {
+  const auto progress =
+      communicator->progressLayout().receipt(bootstrapEpRef->progressLane);
+  const bool progressMatches = parsedHandshake.progress == progress &&
+      (!sameHost || bootstrapEpRef->progressLane == 0);
+  if (hasWorkerAddress && sameHost && progressMatches) {
     serverWorkerAddress = communicator->getWorkerAddress();
     if (serverWorkerAddress.empty() ||
         serverWorkerAddress.size() > kMaxCpuRowWorkerAddressBytes) {
@@ -203,7 +213,7 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   // before sending this ACK. In pull mode a matching sequenced grant is
   // also required for every committed response, including natural EOS.
   auto responseStatus = CpuRowHandshakeResponseStatus::kServerUnavailable;
-  if (parsedHandshake.fetchMode == cpuRowFetchWireMode()) {
+  if (progressMatches && parsedHandshake.fetchMode == cpuRowFetchWireMode()) {
     auto exchangeServer =
         UcxCpuRowExchangeServer::create(communicator, dataEpRef, key, true);
     exchangeServer->postDataEndpointAckReceive();
@@ -216,7 +226,9 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
         UcxCpuRowOutputQueueManager::getInstanceRef()->registerExchangeServer(
             exchangeServer));
   } else {
-    LOG(ERROR) << "CPU FETCH handshake mode mismatch: " << key.toString();
+    LOG(ERROR) << "CPU FETCH/worker handshake mismatch: " << key.toString()
+               << " expected lane receipt " << static_cast<int>(progress)
+               << " received " << static_cast<int>(parsedHandshake.progress);
   }
   if (responseStatus != CpuRowHandshakeResponseStatus::kAccepted) {
     // A rejected source must receive an explicit terminal response. The
@@ -232,7 +244,8 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
       serverWorkerAddress,
       responseStatus == CpuRowHandshakeResponseStatus::kAccepted
           ? communicator->getHostIdHash()
-          : 0);
+          : 0,
+      progress);
 
   uint64_t responseTag = getHandshakeResponseTag(fnv1a_32(key.toString()));
   // Keep the control-plane response on the listener endpoint that received the

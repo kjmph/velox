@@ -89,6 +89,7 @@ struct ParsedCpuHandshakeResponse {
   std::string_view serverWorkerAddress;
   uint32_t serverHostIdHash{0};
   uint8_t fetchMode{0};
+  uint8_t progress{0};
 };
 
 std::string_view handshakeResponseStatusName(
@@ -166,7 +167,8 @@ ParsedCpuHandshakeResponse parseCpuHandshakeResponse(
       header.status,
       std::string_view(address, header.serverWorkerAddressBytes),
       header.serverHostIdHash,
-      header.reserved[0]};
+      header.reserved[0],
+      header.reserved[1]};
 }
 } // namespace
 
@@ -403,7 +405,9 @@ void UcxCpuRowExchangeSource::cleanUp() {
       }
     }
     dataRequests_.clear();
-    communicator_->deferTagReceiveCancellation(std::move(receiveRequests));
+    communicator_->deferTagReceiveCancellation(
+        std::move(receiveRequests),
+        endpointRef_ ? endpointRef_->progressLane : 0);
   }
 
   if (endpointRef_) {
@@ -579,11 +583,18 @@ void UcxCpuRowExchangeSource::sendHandshake() {
 
   CpuRowHandshakeHeader header{};
   const auto flow = cpuRowFetchWireMode();
-  if (flow != 0) {
+  const auto& layout = communicator_->progressLayout();
+  const auto target = layout.route(host_, port_);
+  if (layout.enabled()) {
+    header.headerSize += 2;
+  } else if (flow != 0) {
     ++header.headerSize;
   }
   auto handshakeReq = std::make_shared<std::vector<uint8_t>>(
       header.headerSize + workerAddress.size());
+  if (layout.enabled()) {
+    (*handshakeReq)[sizeof(header) + 1] = layout.receipt(target.remote);
+  }
   if (flow != 0) {
     (*handshakeReq)[sizeof(header)] = flow;
   }
@@ -802,14 +813,24 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   }
 
   handshakeAccepted_ = true;
-  if (response.fetchMode != cpuRowFetchWireMode()) {
+  const auto& layout = communicator_->progressLayout();
+  const auto target = layout.route(host_, port_);
+  if (response.fetchMode != cpuRowFetchWireMode() ||
+      response.progress != layout.receipt(target.remote) ||
+      endpointRef_->progressLane != target.local ||
+      (target.crossHost &&
+       response.dataEndpointMode != CpuRowDataEndpointMode::kBootstrap)) {
     // An older producer ignored the extension. It is READY-gated: abort it
     // on the selected endpoint without ever starting normal data exchange.
-    queue_->setError("CPU FETCH mode was not echoed by the producer");
+    queue_->setError(
+        "CPU FETCH mode or progress lane did not match the producer");
     closeRequested_.store(true);
     deliverEndMarker();
     startAbortDrain();
     return;
+  }
+  if (target.crossHost) {
+    remoteProgressLane_ = static_cast<int>(endpointRef_->progressLane);
   }
   // Both the bootstrap and same-host data paths are READY-gated. Post the
   // first metadata receive before sending this ACK so the producer can never
@@ -1419,6 +1440,7 @@ void UcxCpuRowExchangeSource::onData(
 
     auto received = std::make_unique<UcxCpuRowPayload>();
     received->slotTraceNs = ptr->slotMetadataNs;
+    received->remoteProgressLane = remoteProgressLane_;
     if (ptr->metadataNs) {
       received->observation =
           std::make_unique<CpuRowBundleObservation>(CpuRowBundleObservation{

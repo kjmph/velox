@@ -243,7 +243,12 @@ void ensureCommunicatorStarted() {
       return;
     }
     std::thread([c = comm]() { c->run(); }).detach();
-    if (readyFuture.valid()) {
+    if (comm->progressLayout().enabled()) {
+      if (readyFuture.valid()) {
+        std::move(readyFuture).get();
+      }
+      VELOX_CHECK(comm->progressReady(), "CPU progress workers are not ready");
+    } else if (readyFuture.valid()) {
       std::move(readyFuture).wait();
     }
     communicatorReady.store(true, std::memory_order_release);

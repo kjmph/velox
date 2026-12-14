@@ -56,6 +56,7 @@ struct UcxCpuRowPayload {
   std::unique_ptr<CpuRowBundleObservation> observation;
   // Local only: producer FIFO insertion or receiver metadata observation.
   int64_t slotTraceNs{0};
+  int remoteProgressLane{-1};
 };
 
 /// Callback fired when data becomes available on a destination queue. A

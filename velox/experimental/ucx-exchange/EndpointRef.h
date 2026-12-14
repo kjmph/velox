@@ -34,8 +34,12 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
  public:
   EndpointRef(
       const std::shared_ptr<ucxx::Endpoint> endpoint,
-      std::string peerIp = "")
-      : endpoint_{endpoint}, peerIp_{std::move(peerIp)}, communicators_{} {}
+      std::string peerIp = "",
+      size_t lane = 0)
+      : endpoint_{endpoint},
+        progressLane{lane},
+        peerIp_{std::move(peerIp)},
+        communicators_{} {}
 
   /// @brief Static method that is called when the underlying UCXX system closes
   /// the endpoint. In this case, all communication elements are informed that
@@ -74,6 +78,7 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
   }
 
   const std::shared_ptr<ucxx::Endpoint> endpoint_;
+  const size_t progressLane;
 
  private:
   /// The peer's actual IP address extracted from the connection request.

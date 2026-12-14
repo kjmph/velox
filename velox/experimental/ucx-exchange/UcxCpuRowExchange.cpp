@@ -281,6 +281,12 @@ RowVectorPtr UcxCpuRowExchange::getOutput() {
   // first touches it. Later calls drain more rows from the same bundle
   // for free.
   const uint64_t bytesToCharge = currentPageBytesPending_;
+  if (bytesToCharge && currentReceived_->remoteProgressLane >= 0) {
+    stats_.wlock()->addRuntimeStat(
+        fmt::format(
+            "veraProgressLane{}Bytes", currentReceived_->remoteProgressLane),
+        RuntimeCounter(bytesToCharge, RuntimeCounter::Unit::kBytes));
+  }
   currentPageBytesPending_ = 0;
 
   // If the stream is exhausted, drop the bundle so isBlocked() can pull

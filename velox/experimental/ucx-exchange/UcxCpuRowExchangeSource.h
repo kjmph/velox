@@ -227,6 +227,7 @@ class UcxCpuRowExchangeSource
   std::atomic<bool> closed_{false};
   bool cleanupStarted_{false};
   bool handshakeAccepted_{false};
+  int remoteProgressLane_{-1};
   bool abortSent_{false};
   bool atEnd_{false};
   uint32_t endSequence_{0};

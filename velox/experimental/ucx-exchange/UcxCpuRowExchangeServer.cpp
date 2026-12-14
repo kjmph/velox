@@ -273,7 +273,9 @@ void UcxCpuRowExchangeServer::close() {
     if (abortRequest_) {
       receiveRequests.push_back(std::move(abortRequest_));
     }
-    communicator_->deferTagReceiveCancellation(std::move(receiveRequests));
+    communicator_->deferTagReceiveCancellation(
+        std::move(receiveRequests),
+        endpointRef_ ? endpointRef_->progressLane : 0);
   }
 
   auto self = getSelfPtr();

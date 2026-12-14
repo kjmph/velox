@@ -14,6 +14,22 @@
 
 find_package(Threads REQUIRED)
 
+add_executable(ucx_cpu_progress_stress CpuProgressStress.cpp)
+target_include_directories(ucx_cpu_progress_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../..)
+target_link_libraries(ucx_cpu_progress_stress PRIVATE Threads::Threads)
+add_test(NAME ucx_cpu_progress_stress COMMAND ucx_cpu_progress_stress)
+set_tests_properties(ucx_cpu_progress_stress PROPERTIES TIMEOUT 60)
+
+if(NOT VELOX_ENABLE_CUDF)
+  add_executable(ucx_cpu_progress_test CpuProgressTest.cpp)
+  target_link_libraries(
+    ucx_cpu_progress_test
+    PRIVATE velox_ucx_exchange Folly::folly GTest::gtest GTest::gtest_main Threads::Threads
+  )
+  add_test(NAME ucx_cpu_progress_test COMMAND ucx_cpu_progress_test)
+  set_tests_properties(ucx_cpu_progress_test PROPERTIES TIMEOUT 90 ENVIRONMENT "UCX_TLS=tcp,self")
+endif()
+
 add_executable(ucx_communicator_test CommunicatorTest.cpp)
 
 add_test(NAME ucx_communicator_test COMMAND ucx_communicator_test)

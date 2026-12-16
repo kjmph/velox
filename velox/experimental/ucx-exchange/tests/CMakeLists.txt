@@ -26,6 +26,15 @@ target_link_libraries(ucx_cpu_emitter_stress PRIVATE Threads::Threads)
 add_test(NAME ucx_cpu_emitter_stress COMMAND ucx_cpu_emitter_stress)
 set_tests_properties(ucx_cpu_emitter_stress PROPERTIES TIMEOUT 60)
 
+add_executable(ucx_cpu_frame_pool_stress CpuFramePoolStress.cpp)
+target_include_directories(
+  ucx_cpu_frame_pool_stress
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../..
+)
+target_link_libraries(ucx_cpu_frame_pool_stress PRIVATE Threads::Threads)
+add_test(NAME ucx_cpu_frame_pool_stress COMMAND ucx_cpu_frame_pool_stress)
+set_tests_properties(ucx_cpu_frame_pool_stress PROPERTIES TIMEOUT 90)
+
 if(NOT VELOX_ENABLE_CUDF)
   add_executable(ucx_cpu_progress_test CpuProgressTest.cpp)
   target_link_libraries(

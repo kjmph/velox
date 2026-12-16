@@ -274,10 +274,17 @@ std::shared_ptr<Communicator> Communicator::initAndGet(
     return nullptr;
   }
   std::call_once(onceFlag, [&] {
+    bool poolEnabled = false;
 #ifndef VELOX_ENABLE_CUDF
     const auto layout = CpuProgressLayout::fromEnvironment(port);
+    if (const auto* value = std::getenv("VELOX_UCX_CPU_FRAME_POOL")) {
+      const std::string_view mode(value);
+      VELOX_CHECK(mode == "0" || mode == "1", "Expected CPU frame pool 0 or 1");
+      poolEnabled = mode == "1";
+      LOG(INFO) << "VQ18_POOL_V1 " << ::getpid() << " " << int(poolEnabled);
+    }
 #endif
-    instancePtr_ = std::shared_ptr<Communicator>(new Communicator());
+    instancePtr_ = std::shared_ptr<Communicator>(new Communicator(poolEnabled));
 #ifndef VELOX_ENABLE_CUDF
     instancePtr_->progressLayout_ = layout;
 #endif
@@ -583,6 +590,8 @@ void Communicator::runImpl() {
   auto* probe = dispatchProbeEnabled() ? &counts : nullptr;
   uint64_t seq = 0;
   uint64_t binStart = probe ? CpuDispatchProbe::nowNs() : 0;
+  auto poolTick = std::chrono::steady_clock::now();
+  uint64_t poolSeq = 0;
 #if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
   if (std::getenv("VELOX_UCX_CPU_DISPATCH_PROBE")) {
     LOG(INFO) << "VQ18_DISPATCH_V1 start " << ::getpid() << ' '
@@ -594,6 +603,16 @@ void Communicator::runImpl() {
     try {
       // Periodic heartbeat for diagnostic logging.
       auto now = std::chrono::steady_clock::now();
+      if (framePool_.enabled() && now - poolTick >= std::chrono::seconds(1)) {
+        poolTick = now;
+        const auto rx = framePool_.stats(CpuFramePool::Kind::Receive);
+        const auto tx = framePool_.stats(CpuFramePool::Kind::PackedSend);
+        LOG(INFO) << "VQ18_POOL_COUNTS_V1 " << ::getpid() << " " << ++poolSeq
+                  << " " << rx.hits << " " << rx.misses << " " << rx.bypasses
+                  << " " << rx.ownedBytes << " " << rx.idleBytes << " "
+                  << tx.hits << " " << tx.misses << " " << tx.bypasses << " "
+                  << tx.ownedBytes << " " << tx.idleBytes;
+      }
       if (probe) {
         const uint64_t end =
             std::chrono::duration_cast<std::chrono::nanoseconds>(

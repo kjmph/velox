@@ -32,6 +32,7 @@
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/CpuAsyncEmitter.h"
+#include "velox/experimental/ucx-exchange/CpuFramePool.h"
 #include "velox/experimental/ucx-exchange/CpuProgress.h"
 #include "velox/experimental/ucx-exchange/WorkQueue.h"
 
@@ -181,6 +182,9 @@ class Communicator {
   const CpuProgressLayout& progressLayout() const {
     return progressLayout_;
   }
+  CpuFramePool& cpuFramePool() {
+    return framePool_;
+  }
   bool progressReady() const {
     return lifecycle_.published() && lifecycle_.running();
   }
@@ -230,8 +234,7 @@ class Communicator {
  private:
   friend struct CpuProgressTestAccess;
   void runImpl();
-  Communicator() =
-      default; // Private constructor to prevent direct instantiation
+  explicit Communicator(bool poolEnabled = false) : framePool_(poolEnabled) {}
   // delete some methods to make the Communicator a singleton.
   Communicator(const Communicator&) = delete; // Prevent copying
   Communicator& operator=(const Communicator&) = delete; // Prevent assignment
@@ -255,6 +258,7 @@ class Communicator {
     std::shared_ptr<ucxx::Listener> listener;
   };
   CpuProgressLayout progressLayout_;
+  CpuFramePool framePool_;
   CpuProgressLifecycle lifecycle_;
   // Fixed storage: listener and thread callbacks retain addresses of lanes.
   std::array<ProgressLane, CpuProgressLayout::kMaxWorkers> lanes_;

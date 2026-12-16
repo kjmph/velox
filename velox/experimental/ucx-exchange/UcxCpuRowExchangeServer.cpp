@@ -673,7 +673,7 @@ void UcxCpuRowExchangeServer::sendData(
     std::vector<std::shared_ptr<UcxCpuRowPayload>> pendingChunks;
     int64_t pendingBytes = 0;
 
-    auto flushPending = [&pendingChunks, &pendingBytes, &multiState]() {
+    auto flushPending = [this, &pendingChunks, &pendingBytes, &multiState]() {
       if (pendingChunks.empty()) {
         return;
       }
@@ -684,8 +684,8 @@ void UcxCpuRowExchangeServer::sendData(
           static_cast<int64_t>(packedSize),
           pendingBytes,
           "Packed CPU row frame size exceeds size_t");
-      std::shared_ptr<uint8_t> buf(
-          new uint8_t[packedSize], [](uint8_t* p) { delete[] p; });
+      auto buf = communicator_->cpuFramePool().acquire(
+          CpuFramePool::Kind::PackedSend, packedSize);
       std::vector<const folly::IOBuf*> payloads;
       payloads.reserve(pendingChunks.size());
       for (const auto& chunk : pendingChunks) {

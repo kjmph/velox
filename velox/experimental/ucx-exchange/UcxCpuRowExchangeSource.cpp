@@ -27,6 +27,7 @@
 #include <limits>
 #include <vector>
 #include "velox/common/EnumDefine.h"
+#include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
 
 using namespace facebook::velox::exec;
@@ -1305,9 +1306,8 @@ void UcxCpuRowExchangeSource::startDataReceive(
   // memcpy. PrestoSerializer's stream walks the chain natively.
   ptr->frameBufs.reserve(numFrames);
   for (size_t i = 0; i < numFrames; ++i) {
-    ptr->frameBufs.emplace_back(
-        new uint8_t[ptr->metadata.frameSizes[i]],
-        [](uint8_t* p) { delete[] p; });
+    ptr->frameBufs.push_back(communicator_->cpuFramePool().acquire(
+        CpuFramePool::Kind::Receive, ptr->metadata.frameSizes[i]));
   }
   ptr->completion = std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
 

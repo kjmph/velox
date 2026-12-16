@@ -54,6 +54,12 @@ class CommElement {
   /// specific communication pattern.
   virtual void process() = 0;
 
+  // Only CPU row producers can pull and post from the emitter. Source
+  // callbacks, endpoints and other protocols stay on the main dispatcher.
+  virtual bool isCpuRowProducer() const {
+    return false;
+  }
+
   // Called when the underlying endpoint was closed
   // or the communicator is finished.
   virtual void close() = 0;
@@ -122,8 +128,8 @@ class CommElement {
     }
   }
 
-  /// Runs a snapshot of queued callbacks on the communicator state-machine
-  /// thread. Events queued while draining are handled by a later dispatch.
+  /// Runs a snapshot on the element's dispatch owner. Events queued while
+  /// draining are handled by a later dispatch.
   /// Returns true when at least one event was run.
   bool drainStateEvents();
 

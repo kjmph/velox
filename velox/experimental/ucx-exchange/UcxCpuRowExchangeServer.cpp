@@ -15,6 +15,10 @@
  */
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchangeServer.h"
 #include <glog/logging.h>
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -848,6 +852,18 @@ void UcxCpuRowExchangeServer::sendData(
             .build();
     dataRequests_.push_back(std::move(req));
   }
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+  // Only the first full bundle posted by each submitting thread. No shared
+  // counters and no logging from UCXX callbacks or polling loops.
+  static thread_local const bool recorded = [] {
+    if (std::getenv("VELOX_UCX_CPU_ASYNC_EMITTER")) {
+      LOG(INFO) << "VQ18_POST_V1 " << ::getpid() << " "
+                << ::syscall(SYS_gettid);
+    }
+    return true;
+  }();
+  (void)recorded;
+#endif
 }
 
 void UcxCpuRowExchangeServer::sendFinalMetadata(int64_t oversizeBytes) {

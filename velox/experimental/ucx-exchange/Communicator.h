@@ -31,6 +31,7 @@
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuAsyncEmitter.h"
 #include "velox/experimental/ucx-exchange/CpuProgress.h"
 #include "velox/experimental/ucx-exchange/WorkQueue.h"
 
@@ -343,7 +344,9 @@ class Communicator {
   void drainRequestsForShutdown();
 
   // Primary-thread work dispatch.
-  void drainWorkQueue(CpuDispatchProbe* probe = nullptr);
+  void drainWorkQueue(
+      CpuDispatchProbe* probe = nullptr,
+      CpuAsyncEmitter<CommElement>* emitter = nullptr);
 
   // Heartbeat state for diagnostic logging.
   std::chrono::steady_clock::time_point lastHeartbeat_{

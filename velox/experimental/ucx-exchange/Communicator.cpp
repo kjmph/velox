@@ -41,6 +41,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/CpuDispatchProbe.h"
+#include "velox/experimental/ucx-exchange/CpuRowFetch.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowAcceptor.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -406,7 +407,7 @@ void Communicator::runImpl() {
     }
 
     // UCXX progress runs on a dedicated thread below, while exchange state
-    // machines submit requests from this communicator thread. Delay request
+    // machines submit from dispatch or the CPU emitter. Delay request
     // submission onto the progress thread so RequestTag::request(),
     // publishRequest(), and process() cannot race a completion callback.
     lane.worker = lane.context->workerBuilder()
@@ -453,8 +454,8 @@ void Communicator::runImpl() {
           cpuInfo, &UcxCpuRowAcceptor::cStyleAMCallback);
     }
 
-    // The thread that called run() owns CommElement::process() /
-    // state-machine dispatch. The UCXX progress thread owns worker progress and
+    // The thread that called run() dispatches elements, optionally handing
+    // CPU producers to the emitter. UCXX owns worker progress and
     // callback execution. A single connection stays on its owning worker.
     LOG(INFO) << "Communicator starting one UCXX progress thread "
               << "(maxWorkItemsPerDrain=" << maxWorkItemsPerDrain() << ")";
@@ -556,6 +557,25 @@ void Communicator::runImpl() {
     lifecycle_.finishAll(progressLayout_.size(), finish);
   });
 
+  // Local ownership is intentional. Join on every exit before the progress
+  // thread guard runs, even when startup or a dispatch turn throws.
+  std::unique_ptr<CpuAsyncEmitter<CommElement>> emitter;
+#if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
+  if (const auto* value = std::getenv("VELOX_UCX_CPU_ASYNC_EMITTER")) {
+    const std::string_view mode(value);
+    VELOX_CHECK(mode == "0" || mode == "1", "Expected CPU emitter 0 or 1");
+    if (mode == "1") {
+      VELOX_CHECK(
+          progressLayout_.enabled() && !blockingMode &&
+              cpuRowFetchMode() == CpuRowFetchMode::Pull &&
+              !dispatchProbeEnabled(),
+          "CPU emitter requires explicit polling lanes, pull and no dispatch probe");
+      emitter = std::make_unique<CpuAsyncEmitter<CommElement>>();
+    }
+    LOG(INFO) << "VQ18_ASYNC_V1 " << ::getpid() << " " << ::syscall(SYS_gettid)
+              << " " << int(emitter != nullptr);
+  }
+#endif
   promise_.setValue();
 
   VLOG(3) << "Communicator running.";
@@ -673,7 +693,7 @@ void Communicator::runImpl() {
 
       // Drain primary-thread work. The UCXX progress thread is the only
       // thread that progresses the worker.
-      drainWorkQueue(probe);
+      drainWorkQueue(probe, emitter.get());
 
       // Clean up deferred requests that UCX has fully processed.
       // These are cancelled requests whose GPU buffers needed to stay
@@ -689,6 +709,13 @@ void Communicator::runImpl() {
   }
   VLOG(3) << "Communicator stopping.";
 
+  if (emitter) {
+    // Callback intake, delayed submission and UCXX progress are still live.
+    // The graceful abort/drain below resumes single-owner inline dispatch.
+    emitter->stopAndDrain();
+    emitter->check();
+    emitter.reset();
+  }
   lifecycle_.quiesceHandshakes();
   drainRequestsForShutdown();
 }
@@ -1189,7 +1216,12 @@ void Communicator::drainRequestsForShutdown() {
                << " incomplete UCXX request(s) after the drain timeout";
 }
 
-void Communicator::drainWorkQueue(CpuDispatchProbe* probe) {
+void Communicator::drainWorkQueue(
+    CpuDispatchProbe* probe,
+    CpuAsyncEmitter<CommElement>* emitter) {
+  if (emitter) {
+    emitter->check();
+  }
   // Primary-thread work dispatch. The UCXX progress thread does not run
   // CommElement::process(). Keep the try-lock path because close() can
   // still race from driver / endpoint-cleanup paths.
@@ -1215,6 +1247,16 @@ void Communicator::drainWorkQueue(CpuDispatchProbe* probe) {
       continue;
     }
 
+    if (emitter && comms->isCpuRowProducer()) {
+      // Do not clear the queued bit here. Transfer it with the turn or
+      // requeue it behind other work on saturation, just like a busy lock.
+      if (emitter->trySubmit(comms)) {
+        anyProcessed = true;
+      } else {
+        deferred.emplace_back(std::move(comms), ready);
+      }
+      continue;
+    }
     std::unique_lock<std::recursive_mutex> lock(
         comms->processMutex_, std::try_to_lock);
     if (!lock.owns_lock()) {

@@ -66,6 +66,10 @@ class UcxCpuRowExchangeServer
 
   void process() override;
 
+  bool isCpuRowProducer() const override {
+    return true;
+  }
+
   void close() override;
 
   bool supportsCommunicatorShutdownDrain() const override {

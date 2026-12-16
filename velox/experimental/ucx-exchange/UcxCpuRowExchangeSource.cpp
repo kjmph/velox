@@ -818,6 +818,9 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   if (response.fetchMode != cpuRowFetchWireMode() ||
       response.progress != layout.receipt(target.remote) ||
       endpointRef_->progressLane != target.local ||
+      (layout.dedicatedShm() && !target.crossHost &&
+       response.dataEndpointMode !=
+           CpuRowDataEndpointMode::kSameHostWorkerAddress) ||
       (target.crossHost &&
        response.dataEndpointMode != CpuRowDataEndpointMode::kBootstrap)) {
     // An older producer ignored the extension. It is READY-gated: abort it

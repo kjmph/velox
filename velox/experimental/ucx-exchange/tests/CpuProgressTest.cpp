@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <set>
 #include <thread>
@@ -33,13 +34,14 @@ namespace facebook::velox::ucx_exchange {
 struct CpuProgressTestAccess {
   static void checkBusyPort(uint16_t bound) {
     Communicator c;
-    c.port_ = bound - CpuProgressLayout::kStride;
+    c.port_ = bound - 4 * CpuProgressLayout::kStride;
     c.progressLayout_ = CpuProgressLayout(
-        "2",
+        "4",
         "127.0.0.1:" + std::to_string(c.port_) +
-            ",127.0.0.2:18083,127.0.0.3:18083",
+            ",127.0.0.2:18083,127.0.0.2:18087,127.0.0.3:18083,127.0.0.3:18087",
         "127.0.0.1",
-        c.port_);
+        c.port_,
+        "1");
     auto ready = c.promise_.getSemiFuture();
     // Even if a platform unexpectedly allows reusing the busy socket,
     // exit the loop and fail the exception assertion instead of hanging.
@@ -53,13 +55,14 @@ struct CpuProgressTestAccess {
       EXPECT_FALSE(lane.worker && lane.worker->isProgressThreadRunning());
     }
   }
-  static void configure(Communicator& c) {
+  static void configure(Communicator& c, bool split) {
     c.progressLayout_ = CpuProgressLayout(
         "4",
         "127.0.0.1:18083,127.0.0.2:18083,127.0.0.2:18087,"
         "127.0.0.3:18083,127.0.0.3:18087",
         "127.0.0.1",
-        18083);
+        18083,
+        split ? "1" : "0");
   }
   static uint16_t port(Communicator& c, size_t index) {
     return c.lanes_.at(index).listener->getPort();
@@ -85,7 +88,7 @@ TEST(CpuProgressTest, failedListenerNeverPublishesPartialStartup) {
   ASSERT_EQ(bind(fd, reinterpret_cast<sockaddr*>(&addr), len), 0);
   ASSERT_EQ(listen(fd, 1), 0);
   ASSERT_EQ(getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
-  ASSERT_GE(ntohs(addr.sin_port), 1032);
+  ASSERT_GE(ntohs(addr.sin_port), 1024 + 4 * CpuProgressLayout::kStride);
   CpuProgressTestAccess::checkBusyPort(ntohs(addr.sin_port));
 }
 
@@ -100,23 +103,22 @@ bool untilReady(F ok) {
   return true;
 }
 
-TEST(
-    CpuProgressTest,
-    identicalTagsAreWorkerLocalAndCancellationDrainsOnEveryOwner) {
+template <size_t kWidth>
+void checkOwners() {
   ContinueFuture ready;
   auto c = Communicator::initAndGet(0, "", &ready);
   ASSERT_NE(c, nullptr);
-  CpuProgressTestAccess::configure(*c);
+  CpuProgressTestAccess::configure(*c, kWidth == 5);
+  ASSERT_EQ(c->progressLayout().size(), kWidth);
   auto ctx = ucxx::contextBuilder(
                  UCP_FEATURE_AM | UCP_FEATURE_TAG | UCP_FEATURE_WAKEUP)
                  .build();
   auto peer =
       ctx->workerBuilder().delayedSubmission(true).pythonFuture(false).build();
-  constexpr size_t kWidth = 4;
   std::array<std::shared_ptr<ucxx::Endpoint>, kWidth> clients;
   std::array<std::shared_ptr<EndpointRef>, kWidth> servers;
   std::array<std::shared_ptr<ucxx::Request>, kWidth> tx, rx, pending;
-  std::array<uint64_t, kWidth> sent{41, 42, 43, 44}, received{}, cancelled{};
+  std::array<uint64_t, kWidth> sent{}, received{}, cancelled{};
   auto stopPeer = folly::makeGuard([&] {
     if (peer->isProgressThreadRunning())
       peer->stopProgressThread();
@@ -160,6 +162,7 @@ TEST(
                 .build();
   }
   for (size_t i = kWidth; i-- > 0;) {
+    sent[i] = 41 + i;
     tx[i] = clients[i]
                 ->tagSendBuilder(&sent[i], sizeof(uint64_t), ucxx::Tag{1234})
                 .pythonFuture(false)
@@ -175,7 +178,7 @@ TEST(
     EXPECT_EQ(received[i], sent[i]);
   }
 
-  // Freeze all four workers in the previous delayed-submission snapshot.
+  // Freeze every worker in the previous delayed-submission snapshot.
   // A sentinel posted to worker zero instead of the endpoint's worker can
   // now run before the receive is published. Release zero first.
   std::array<std::promise<void>, kWidth> gates;
@@ -225,6 +228,15 @@ TEST(
   for (size_t i = 0; i < kWidth; ++i) {
     EXPECT_EQ(pending[i]->getStatus(), UCS_ERR_CANCELED);
     EXPECT_FALSE(servers[i]->endpoint_->getWorker()->isProgressThreadRunning());
+  }
+}
+TEST(
+    CpuProgressTest,
+    identicalTagsAreWorkerLocalAndCancellationDrainsOnEveryOwner) {
+  if (std::getenv("VELOX_TEST_DEDICATED_SHM")) {
+    checkOwners<5>();
+  } else {
+    checkOwners<4>();
   }
 }
 } // namespace

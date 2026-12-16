@@ -28,6 +28,12 @@ if(NOT VELOX_ENABLE_CUDF)
   )
   add_test(NAME ucx_cpu_progress_test COMMAND ucx_cpu_progress_test)
   set_tests_properties(ucx_cpu_progress_test PROPERTIES TIMEOUT 90 ENVIRONMENT "UCX_TLS=tcp,self")
+  # Each layout needs its own process because the communicator starts once.
+  add_test(NAME ucx_cpu_shm_lane_test COMMAND ucx_cpu_progress_test)
+  set_tests_properties(
+    ucx_cpu_shm_lane_test
+    PROPERTIES TIMEOUT 90 ENVIRONMENT "UCX_TLS=tcp,self;VELOX_TEST_DEDICATED_SHM=1"
+  )
 endif()
 
 add_executable(ucx_communicator_test CommunicatorTest.cpp)

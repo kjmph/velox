@@ -39,7 +39,9 @@ namespace facebook::velox::ucx_exchange {
 // Local peers keep the original listener + worker-address/SHM path.
 class CpuProgressLayout {
  public:
-  static constexpr size_t kMaxWorkers = 4;
+  // Optional fifth owner: local worker-address traffic stays on lane 0,
+  // while the same four remote assignments move from 0..3 to 1..4.
+  static constexpr size_t kMaxWorkers = 5;
   static constexpr unsigned kStride = 8;
   struct Route {
     size_t local{0};
@@ -53,12 +55,18 @@ class CpuProgressLayout {
       std::string_view width,
       std::string_view hosts,
       std::string_view localHost,
-      uint16_t port) {
+      uint16_t port,
+      std::string_view dedicatedShm = "0") {
     if (width != "1" && width != "2" && width != "4") {
       throw std::invalid_argument(
           "CPU progress worker count must be 1, 2 or 4");
     }
-    size_ = width[0] - '0';
+    if (dedicatedShm != "0" && !(dedicatedShm == "1" && width == "4")) {
+      throw std::invalid_argument(
+          "Dedicated SHM requires four remote workers and a 0/1 switch");
+    }
+    firstRemote_ = dedicatedShm == "1" ? 1 : 0;
+    remoteCount_ = width[0] - '0';
     std::set<std::pair<std::string, uint16_t>> listeners;
     size_t here = 0;
     size_t remote = 0;
@@ -86,7 +94,7 @@ class CpuProgressLayout {
       if (inet_pton(AF_INET, peer.host.c_str(), &address) != 1) {
         throw std::invalid_argument("Invalid CPU progress IPv4 address");
       }
-      for (size_t lane = 0; lane < size_; ++lane) {
+      for (size_t lane = 0; lane < size(); ++lane) {
         if (!listeners.emplace(peer.host, lanePort(base, lane)).second) {
           throw std::invalid_argument("Overlapping CPU progress listeners");
         }
@@ -102,7 +110,7 @@ class CpuProgressLayout {
       }
       hosts.remove_prefix(comma + 1);
     }
-    if (here != 1 || remote < size_) {
+    if (here != 1 || remote < remoteCount_) {
       throw std::invalid_argument(
           "Missing local rank or insufficient remote CPU peers");
     }
@@ -110,30 +118,41 @@ class CpuProgressLayout {
 
   static CpuProgressLayout fromEnvironment(uint16_t port) {
     const auto* count = std::getenv("VELOX_UCX_CPU_PROGRESS_WORKERS");
+    const auto* split = std::getenv("VELOX_UCX_CPU_DEDICATED_SHM");
     if (!count) {
+      if (split && std::string_view(split) != "0") {
+        throw std::invalid_argument("Dedicated SHM requires progress workers");
+      }
       return {};
     }
     const auto* host = std::getenv("VELOX_UCX_CPU_PROGRESS_HOST");
     const auto* peers = std::getenv("VELOX_UCX_CPU_PROGRESS_PEERS");
-    return CpuProgressLayout(count, peers ? peers : "", host ? host : "", port);
+    return CpuProgressLayout(
+        count, peers ? peers : "", host ? host : "", port, split ? split : "0");
   }
 
   size_t size() const {
-    return size_;
+    return firstRemote_ + remoteCount_;
+  }
+  bool dedicatedShm() const {
+    return firstRemote_ != 0;
+  }
+  bool acceptsPeer(size_t lane, bool sameHost) const {
+    return lane < size() && (sameHost ? lane == 0 : lane >= firstRemote_);
   }
   bool enabled() const {
     return !peers_.empty();
   }
   // Zero preserves the original, unsharded wire protocol.
   uint8_t receipt(size_t index) const {
-    if (index >= size_) {
+    if (index >= size()) {
       throw std::out_of_range("Invalid CPU progress owner");
     }
-    return enabled() ? static_cast<uint8_t>((size_ << 4) | index) : 0;
+    return enabled() ? static_cast<uint8_t>((size() << 4) | index) : 0;
   }
 
   uint16_t lanePort(uint16_t base, size_t lane) const {
-    if (lane >= size_ ||
+    if (lane >= size() ||
         base + lane * kStride > std::numeric_limits<uint16_t>::max()) {
       throw std::out_of_range("Invalid CPU progress lane port");
     }
@@ -166,10 +185,11 @@ class CpuProgressLayout {
     for (size_t i = 0; i < to; ++i) {
       ordinal += peers_[i].host != peers_[from].host;
     }
-    return ordinal % size_;
+    return firstRemote_ + ordinal % remoteCount_;
   }
   std::vector<Peer> peers_;
-  size_t size_{1};
+  size_t remoteCount_{1};
+  size_t firstRemote_{0};
   size_t self_{0};
 };
 

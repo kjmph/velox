@@ -28,6 +28,7 @@
 namespace {
 using facebook::velox::ucx_exchange::CpuProgressLayout;
 using facebook::velox::ucx_exchange::CpuProgressLifecycle;
+constexpr size_t kMax = CpuProgressLayout::kMaxWorkers;
 
 void require(bool ok) {
   if (!ok) {
@@ -54,16 +55,24 @@ void routing() {
   require(
       !CpuProgressLayout().enabled() && CpuProgressLayout().receipt(0) == 0);
   std::set<int> wire;
-  for (size_t n : {1, 2, 4}) {
+  for (size_t n : {1, 2, 4, 5}) {
+    const size_t first = n == 5 ? 1 : 0;
+    const auto remote = n - first;
     std::vector<CpuProgressLayout> ranks;
     for (int i = 0; i < 6; ++i) {
-      ranks.emplace_back(std::to_string(n), peers, host(i), port(i));
+      ranks.emplace_back(
+          std::to_string(remote), peers, host(i), port(i), first ? "1" : "0");
+      require(
+          ranks.back().size() == n && ranks.back().dedicatedShm() == (n == 5));
     }
     for (size_t lane = 0; lane < n; ++lane) {
       require(wire.insert(ranks[0].receipt(lane)).second);
+      require(ranks[0].acceptsPeer(lane, true) == (lane == 0));
+      require(ranks[0].acceptsPeer(lane, false) == (lane >= first));
     }
     for (int i = 0; i < 6; ++i) {
-      std::array<size_t, 4> counts{};
+      std::array<size_t, kMax> counts{};
+      const CpuProgressLayout shared("4", peers, host(i), port(i));
       for (int j = 0; j < 6; ++j) {
         const auto f = ranks[i].route(host(j), port(j));
         const auto b = ranks[j].route(host(i), port(i));
@@ -71,20 +80,50 @@ void routing() {
             f.local < n && f.remote < n && f.local == b.remote &&
             f.remote == b.local);
         require(f.crossHost == (i / 2 != j / 2));
+        require(ranks[i].acceptsPeer(f.local, !f.crossHost));
+        require(ranks[j].acceptsPeer(f.remote, !f.crossHost));
         if (f.crossHost) {
+          if (first) {
+            const auto old = shared.route(host(j), port(j));
+            require(f.local == old.local + 1 && f.remote == old.remote + 1);
+          }
           ++counts.at(f.local);
         } else {
           require(!f.local && !f.remote);
         }
       }
       for (size_t lane = 0; lane < n; ++lane) {
-        require(counts[lane] == 4 / n);
+        require(counts[lane] == (lane < first ? 0 : 4 / remote));
         require(ranks[i].lanePort(port(i), lane) == port(i) + 8 * lane);
       }
       reject([&] { ranks[i].route(host(0), 18080); });
       reject([&] { ranks[i].lanePort(65535, n); });
       reject([&] { ranks[i].receipt(n); });
     }
+  }
+  for (const auto* bad : {"", "2", "01", "false", " 1"}) {
+    reject([&] { CpuProgressLayout("4", peers, host(0), port(0), bad); });
+  }
+  for (const auto* bad : {"1", "2", "5"}) {
+    reject([&] { CpuProgressLayout(bad, peers, host(0), port(0), "1"); });
+  }
+  // Only the new fifth listener overlaps / exceeds the port range.
+  for (const auto* tail : {",10.0.0.1:18115", ",10.0.0.5:65504"}) {
+    require(CpuProgressLayout("4", peers + tail, host(0), port(0)).size() == 4);
+    reject(
+        [&] { CpuProgressLayout("4", peers + tail, host(0), port(0), "1"); });
+  }
+  // More peers do not allocate more progress workers.
+  auto many = peers;
+  for (int i = 6; i < 256; ++i) {
+    many += "," + host(i) + ":" + std::to_string(port(i));
+  }
+  const CpuProgressLayout bounded("4", many, host(0), port(0), "1");
+  for (int i = 2; i < 256; ++i) {
+    auto r = bounded.route(host(i), port(i));
+    require(
+        bounded.size() == 5 && r.local == 1 + static_cast<size_t>(i - 2) % 4);
+    require(r.crossHost && r.remote > 0 && r.remote < bounded.size());
   }
   for (const auto* bad : {"", "3", "8", " 2", "01"}) {
     reject([&] { CpuProgressLayout(bad, peers, host(0), port(0)); });
@@ -155,14 +194,14 @@ class Lane {
 };
 
 void startup() {
-  for (size_t failure = 0; failure < 4; ++failure) {
+  for (size_t failure = 0; failure < kMax; ++failure) {
     CpuProgressLifecycle life;
     require(life.begin());
     std::set<size_t> started;
     bool failed = false;
     try {
       life.startAll(
-          4,
+          kMax,
           [&](size_t i) {
             require(!life.published());
             started.insert(i);
@@ -190,30 +229,30 @@ void startup() {
   for (auto& t : launchers)
     t.join();
   require(winners == 1 && !life.running());
-  std::array<int, 4> barriers{};
-  life.startAll(4, [](size_t) {}, [](size_t) {});
+  std::array<int, kMax> barriers{};
+  life.startAll(kMax, [](size_t) {}, [](size_t) {});
   require(!life.running());
-  require(!life.drain(4, [&](size_t i) {
+  require(!life.drain(kMax, [&](size_t i) {
     ++barriers[i];
     return i != 1;
   }));
   require(
       barriers[0] == 2 && barriers[1] == 1 && barriers[2] == 2 &&
-      barriers[3] == 2);
-  life.finishAll(4, [](size_t) {});
+      barriers[3] == 2 && barriers[4] == 2);
+  life.finishAll(kMax, [](size_t) {});
 }
 
 void admission() {
   CpuProgressLifecycle life;
   require(life.begin());
   require(!life.acceptHandshake([] { require(false); }));
-  life.startAll(4, [](size_t) {}, [](size_t) {});
-  std::array<std::promise<void>, 4> entered;
+  life.startAll(kMax, [](size_t) {}, [](size_t) {});
+  std::array<std::promise<void>, kMax> entered;
   std::promise<void> release;
   auto go = release.get_future().share();
-  std::atomic<int> callbacks{0};
+  std::atomic<size_t> callbacks{0};
   std::vector<std::thread> threads;
-  for (size_t i = 0; i < 4; ++i) {
+  for (size_t i = 0; i < kMax; ++i) {
     threads.emplace_back([&, i] {
       require(life.acceptHandshake([&] {
         entered[i].set_value();
@@ -229,7 +268,7 @@ void admission() {
     e.get_future().wait();
   std::thread drain([&] {
     life.quiesceHandshakes();
-    require(callbacks == 4);
+    require(callbacks == kMax);
     life.closeIntake();
   });
   while (life.running())
@@ -239,16 +278,16 @@ void admission() {
   for (auto& t : threads)
     t.join();
   drain.join();
-  life.finishAll(4, [](size_t) {});
+  life.finishAll(kMax, [](size_t) {});
 }
 
 void stress(size_t n) {
   CpuProgressLifecycle life;
   require(life.begin());
-  std::array<std::unique_ptr<Lane>, 4> workers;
-  std::array<std::thread::id, 4> ids;
-  std::array<std::atomic<int>, 4> completed{};
-  std::array<std::atomic<int>, 4> accepted{};
+  std::array<std::unique_ptr<Lane>, kMax> workers;
+  std::array<std::thread::id, kMax> ids;
+  std::array<std::atomic<int>, kMax> completed{};
+  std::array<std::atomic<int>, kMax> accepted{};
   for (size_t i = 0; i < n; ++i) {
     completed[i] = 0;
     accepted[i] = 0;
@@ -311,7 +350,7 @@ void stress(size_t n) {
         queue((j + k) % n);
     });
   }
-  std::array<int, 4> barriers{};
+  std::array<int, kMax> barriers{};
   std::thread shutdown([&] {
     life.stop();
     stopRequested.set_value();
@@ -339,14 +378,23 @@ void stress(size_t n) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  unsigned rounds = 64;
+  if (argc == 2) {
+    const std::string_view arg(argv[1]);
+    const auto end = arg.data() + arg.size();
+    const auto parsed = std::from_chars(arg.data(), end, rounds);
+    require(parsed.ec == std::errc{} && parsed.ptr == end && rounds > 0);
+  } else {
+    require(argc == 1);
+  }
   routing();
   startup();
   admission();
-  for (int round = 0; round < 32; ++round) {
-    for (size_t n : {1, 2, 4})
+  for (unsigned round = 0; round < rounds; ++round) {
+    for (size_t n : {1, 2, 4, 5})
       stress(n);
   }
-  std::cout
-      << "PASS: progress routing, rollback and 96 concurrent shutdown rounds\n";
+  std::cout << "PASS: progress routing, rollback and " << 4ULL * rounds
+            << " concurrent shutdown rounds\n";
 }

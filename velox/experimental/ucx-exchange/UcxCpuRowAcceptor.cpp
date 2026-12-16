@@ -187,10 +187,10 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   const bool hasWorkerAddress = !parsedHandshake.sourceWorkerAddress.empty();
   const bool sameHost = communicator->hasSameHostTransportIdentity(
       parsedHandshake.sourceHostIdHash);
-  const auto progress =
-      communicator->progressLayout().receipt(bootstrapEpRef->progressLane);
+  const auto& layout = communicator->progressLayout();
+  const auto progress = layout.receipt(bootstrapEpRef->progressLane);
   const bool progressMatches = parsedHandshake.progress == progress &&
-      (!sameHost || bootstrapEpRef->progressLane == 0);
+      layout.acceptsPeer(bootstrapEpRef->progressLane, sameHost);
   if (hasWorkerAddress && sameHost && progressMatches) {
     serverWorkerAddress = communicator->getWorkerAddress();
     if (serverWorkerAddress.empty() ||
@@ -213,7 +213,11 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   // before sending this ACK. In pull mode a matching sequenced grant is
   // also required for every committed response, including natural EOS.
   auto responseStatus = CpuRowHandshakeResponseStatus::kServerUnavailable;
-  if (progressMatches && parsedHandshake.fetchMode == cpuRowFetchWireMode()) {
+  // Do not silently benchmark a bootstrap fallback on the dedicated lane.
+  const bool dataPathMatches = !layout.dedicatedShm() || !sameHost ||
+      dataEndpointMode == CpuRowDataEndpointMode::kSameHostWorkerAddress;
+  if (progressMatches && dataPathMatches &&
+      parsedHandshake.fetchMode == cpuRowFetchWireMode()) {
     auto exchangeServer =
         UcxCpuRowExchangeServer::create(communicator, dataEpRef, key, true);
     exchangeServer->postDataEndpointAckReceive();
@@ -227,6 +231,7 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
             exchangeServer));
   } else {
     LOG(ERROR) << "CPU FETCH/worker handshake mismatch: " << key.toString()
+               << " data path matched " << dataPathMatches
                << " expected lane receipt " << static_cast<int>(progress)
                << " received " << static_cast<int>(parsedHandshake.progress);
   }

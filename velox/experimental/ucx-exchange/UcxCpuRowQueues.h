@@ -30,6 +30,7 @@
 #include "velox/core/PlanNode.h"
 #include "velox/exec/OutputBuffer.h" // for the Stats structure
 #include "velox/exec/Task.h"
+#include "velox/experimental/ucx-exchange/CpuDirectPool.h"
 #include "velox/experimental/ucx-exchange/CpuRowBundleObservation.h"
 #include "velox/experimental/ucx-exchange/CpuRowSlotTrace.h"
 
@@ -57,6 +58,8 @@ struct UcxCpuRowPayload {
   // Local only: producer FIFO insertion or receiver metadata observation.
   int64_t slotTraceNs{0};
   int remoteProgressLane{-1};
+  // Producer-side only; the IOBuf is a read-only view of the sealed bytes.
+  std::shared_ptr<CpuDirectPool::Page> directPage{};
 };
 
 /// Callback fired when data becomes available on a destination queue. A

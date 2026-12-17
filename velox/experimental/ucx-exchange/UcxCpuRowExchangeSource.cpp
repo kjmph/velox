@@ -1117,7 +1117,7 @@ void UcxCpuRowExchangeSource::postReceiveWindow() {
     inFlightSequences_.insert(sequenceNumber);
     getMetadata(sequenceNumber);
     if (cpuRowFetchMode() == CpuRowFetchMode::Pull &&
-        remoteMode_ != CpuGetMode::Get) {
+        !cpuReadsRemote(remoteMode_)) {
       sendFetch(sequenceNumber);
     }
   }
@@ -1293,6 +1293,13 @@ void UcxCpuRowExchangeSource::startDataReceive(
     return;
   }
   const size_t numFrames = ptr->metadata.frameSizes.size();
+  if (remoteMode_ == CpuGetMode::Direct &&
+      numFrames > CpuGetTicket::kMaxRanges) {
+    queue_->setError("Too many CPU direct GET ranges");
+    deliverEndMarker();
+    setState(ReceiverState::Done);
+    return;
+  }
   VELOX_CHECK_GT(
       numFrames, 0, "Non-end metadata must carry at least one frame");
 
@@ -1333,48 +1340,62 @@ void UcxCpuRowExchangeSource::startDataReceive(
   if (ptr->metadataNs) {
     ptr->postNs = CpuRowBundleObservation::now();
   }
-  if (remoteMode_ == CpuGetMode::Get) {
+  if (cpuReadsRemote(remoteMode_)) {
     try {
-      VELOX_CHECK_EQ(numFrames, 1);
+      const bool direct = remoteMode_ == CpuGetMode::Direct;
+      if (!direct) {
+        VELOX_CHECK_EQ(numFrames, 1);
+      }
+      const std::vector<int64_t> noRanges;
       auto ready = CpuGetReady::decode(
-          ptr->metadata.remainingBytes, sequenceNumber, totalFrameBytes);
+          ptr->metadata.remainingBytes,
+          sequenceNumber,
+          totalFrameBytes,
+          direct ? ptr->metadata.frameSizes : noRanges);
       if (sequenceNumber == 0) {
         remoteKey_ =
             std::make_shared<CpuGetRemote>(endpointRef_->endpoint_, ready);
+        remoteKey_->requireRc();
+        ++communicator_->cpuGetArena(endpointRef_->progressLane)->streams;
       }
       VELOX_CHECK_NOT_NULL(remoteKey_);
       ptr->ticket = ready.ticket;
       ptr->remote = remoteKey_;
       ptr->metadata.remainingBytes.clear();
-      auto request =
-          ptr->remote->read(ptr->frameBufs.at(0).get(), ptr->ticket)
-              .pythonFuture(false)
-              .callbackFunction(
-                  [weak, sequenceNumber](
-                      ucs_status_t status, std::shared_ptr<void> arg) {
-                    auto data = std::static_pointer_cast<DataAndMetadata>(arg);
-                    const auto result = data->completion->complete(0, status);
-                    if (result.state ==
-                        CpuRowFrameCompletionTracker::State::kDuplicate) {
-                      return;
-                    }
-                    if (data->metadataNs) {
-                      data->lastFrameNs = CpuRowBundleObservation::now();
-                    }
-                    if (auto self = weak.lock()) {
-                      self->enqueueStateEvent(
-                          self,
-                          [raw = self.get(),
-                           sequenceNumber,
-                           status,
-                           arg = std::move(arg)]() mutable {
-                            raw->onData(sequenceNumber, status, std::move(arg));
-                          });
-                    }
-                  })
-              .callbackData(ptr)
-              .build();
-      remoteRequests_.push_back(std::move(request));
+      for (size_t i = 0; i < numFrames; ++i) {
+        auto* dst = ptr->frameBufs[i].get();
+        auto request =
+            (direct ? ptr->remote->readDirect(
+                          dst, ready.offsets.at(i), ptr->metadata.frameSizes[i])
+                    : ptr->remote->read(dst, ptr->ticket))
+                .pythonFuture(false)
+                .callbackFunction([weak, sequenceNumber, i](
+                                      ucs_status_t status,
+                                      std::shared_ptr<void> arg) {
+                  auto data = std::static_pointer_cast<DataAndMetadata>(arg);
+                  const auto result = data->completion->complete(i, status);
+                  if (result.state !=
+                      CpuRowFrameCompletionTracker::State::kComplete) {
+                    return;
+                  }
+                  if (data->metadataNs) {
+                    data->lastFrameNs = CpuRowBundleObservation::now();
+                  }
+                  if (auto self = weak.lock()) {
+                    self->enqueueStateEvent(
+                        self,
+                        [raw = self.get(),
+                         sequenceNumber,
+                         status = result.finalStatus,
+                         arg = std::move(arg)]() mutable {
+                          raw->onData(sequenceNumber, status, std::move(arg));
+                        });
+                  }
+                })
+                .callbackData(ptr)
+                .build();
+        remoteRequests_.push_back(std::move(request));
+      }
       if (getState() != ReceiverState::DrainingAfterAbort) {
         pullWindow_.framesPosted(sequenceNumber);
       }
@@ -1472,7 +1493,8 @@ void UcxCpuRowExchangeSource::onData(
       VELOX_CHECK_NOT_NULL(arena);
       ++arena->received;
       arena->bytes += ptr->metadata.dataSizeBytes;
-      if (remoteMode_ == CpuGetMode::Get) {
+      if (cpuReadsRemote(remoteMode_)) {
+        arena->reads += ptr->metadata.frameSizes.size();
         // Completed into receiver-owned storage, even during abort drain.
         auto release = std::make_shared<CpuGetTicket>(ptr->ticket);
         auto request = endpointRef_->endpoint_

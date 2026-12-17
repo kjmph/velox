@@ -345,9 +345,8 @@ Communicator::~Communicator() {
   for (auto& lane : lanes_) {
     lane.listener.reset();
   }
-  // Note: worker_->flush() was removed - it only applies to RMA (Remote Memory
-  // Access) operations like ucp_put/ucp_get, which this code doesn't use.
-  // This code only uses tag send/recv and active messages.
+  // An exporter-side flush would not prove a peer has finished its GETs.
+  // CpuGetArena quarantines any mapping still waiting for RELEASE.
   VLOG(3) << "Communicator destructed";
 }
 
@@ -409,6 +408,9 @@ void Communicator::runImpl() {
         "Mapped CPU tests require four polling lanes and pull/4");
   }
 #endif
+  const auto direct = mapped && cpuGetMode() == CpuGetMode::Direct
+      ? std::make_shared<CpuDirectPool>()
+      : nullptr;
   for (size_t i = 0; i < progressLayout_.size(); ++i) {
     auto& lane = lanes_[i];
     lane.owner = this;
@@ -426,7 +428,7 @@ void Communicator::runImpl() {
       }
       lane.context = ucxx::contextBuilder(features).build();
       if (mapped) {
-        lane.arena = std::make_shared<CpuGetArena>(lane.context);
+        lane.arena = std::make_shared<CpuGetArena>(lane.context, direct);
       }
     }
 
@@ -613,7 +615,7 @@ void Communicator::runImpl() {
   uint64_t remoteSeq = 0;
   const bool remoteTest = std::getenv("VELOX_UCX_CPU_REMOTE_V1") != nullptr;
   if (remoteTest) {
-    LOG(INFO) << "VERA_REMOTE_V1 " << ::getpid() << " "
+    LOG(INFO) << "VERA_REMOTE_V2 " << ::getpid() << " "
               << static_cast<int>(cpuGetMode()) << " "
               << (mapped ? progressLayout_.size() : 0);
   }
@@ -631,6 +633,7 @@ void Communicator::runImpl() {
       if (mapped && now - remoteTick >= std::chrono::seconds(1)) {
         remoteTick = now;
         uint64_t pub = 0, rel = 0, rx = 0, bytes = 0, errors = 0, live = 0;
+        uint64_t directBytes = 0, stagedBytes = 0, reads = 0, streams = 0;
         for (size_t i = 0; i < progressLayout_.size(); ++i) {
           auto& arena = *lanes_[i].arena;
           pub += arena.published.load();
@@ -639,10 +642,15 @@ void Communicator::runImpl() {
           bytes += arena.bytes.load();
           errors += arena.errors.load();
           live += arena.slots.active();
+          directBytes += arena.directBytes.load();
+          stagedBytes += arena.stagedBytes.load();
+          reads += arena.reads.load();
+          streams += arena.streams.load();
         }
-        LOG(INFO) << "VERA_RMA_COUNTS_V1 " << ::getpid() << " " << ++remoteSeq
+        LOG(INFO) << "VERA_RMA_COUNTS_V2 " << ::getpid() << " " << ++remoteSeq
                   << " " << pub << " " << rel << " " << rx << " " << bytes
-                  << " " << errors << " " << live;
+                  << " " << directBytes << " " << stagedBytes << " " << reads
+                  << " " << streams << " " << errors << " " << live;
       }
       if (framePool_.enabled() && now - poolTick >= std::chrono::seconds(1)) {
         poolTick = now;

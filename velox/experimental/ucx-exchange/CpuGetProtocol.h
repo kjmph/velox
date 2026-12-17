@@ -31,7 +31,16 @@ namespace facebook::velox::ucx_exchange {
 
 // Only affects cross-host CPU streams. v1 uses pull depth four and reserves
 // separate handshake bytes outside the existing 0..5 FETCH encodings.
-enum class CpuGetMode : uint8_t { Off = 0, RegisteredTag = 1, Get = 2 };
+enum class CpuGetMode : uint8_t {
+  Off = 0,
+  RegisteredTag = 1,
+  Get = 2,
+  Direct = 3
+};
+
+inline bool cpuReadsRemote(CpuGetMode mode) {
+  return mode == CpuGetMode::Get || mode == CpuGetMode::Direct;
+}
 
 inline CpuGetMode cpuGetMode() {
   static const auto mode = [] {
@@ -54,7 +63,11 @@ inline CpuGetMode cpuGetMode() {
     if (text == "get") {
       return CpuGetMode::Get;
     }
-    throw std::invalid_argument("Expected CPU remote mode tag, mapped or get");
+    if (text == "direct") {
+      return CpuGetMode::Direct;
+    }
+    throw std::invalid_argument(
+        "Expected CPU remote mode tag, mapped, get or direct");
   }();
   return mode;
 }
@@ -74,6 +87,8 @@ struct CpuGetTicket {
   static constexpr uint32_t kCount = 32;
   static constexpr uint32_t kMaxSequence = 0x00ffffff;
   static constexpr uint64_t kArena = kCount * kCapacity;
+  static constexpr uint64_t kDirectBytes = 4 * kArena;
+  static constexpr size_t kMaxRanges = 256;
 
   uint64_t offset() const {
     return slot * kCapacity;
@@ -115,10 +130,18 @@ class CpuGetSlots {
     return std::nullopt;
   }
   bool retire(const CpuGetTicket& ticket) {
+    return retire(ticket, []() noexcept {});
+  }
+  // Detach the old generation's ownership before a concurrent reserve can
+  // reuse the slot. Destruction of any leases happens outside this lock.
+  template <typename Detach>
+  bool retire(const CpuGetTicket& ticket, Detach detach) {
+    static_assert(noexcept(detach()));
     std::lock_guard<std::mutex> guard(mutex_);
     if (ticket.slot >= slots_.size() || !slots_[ticket.slot].matches(ticket)) {
       return false;
     }
+    detach();
     slots_[ticket.slot] = {};
     --active_;
     return true;
@@ -141,6 +164,8 @@ struct CpuGetReady {
   CpuGetTicket ticket;
   uint64_t base{0};
   std::string key;
+  // Only wire mode 0xa3. The matching lengths are the metadata frame sizes.
+  std::vector<int64_t> offsets{};
 
   static constexpr size_t kMaxKey = 8192;
   std::vector<int64_t> encode() const {
@@ -160,10 +185,17 @@ struct CpuGetReady {
       words.resize(7 + (bytes + 7) / 8);
       std::memcpy(words.data() + 7, key.data(), bytes);
     }
+    if (offsets.size() > CpuGetTicket::kMaxRanges) {
+      throw std::length_error("Too many direct CPU ranges");
+    }
+    words.insert(words.end(), offsets.begin(), offsets.end());
     return words;
   }
-  static CpuGetReady
-  decode(const std::vector<int64_t>& words, uint32_t seq, int64_t size) {
+  static CpuGetReady decode(
+      const std::vector<int64_t>& words,
+      uint32_t seq,
+      int64_t size,
+      const std::vector<int64_t>& lengths = {}) {
     if (words.size() < 7 ||
         words[0] != static_cast<int64_t>(CpuGetTicket::kSeal) ||
         words[1] != seq || seq >= CpuGetTicket::kMaxSequence || words[2] < 0 ||
@@ -171,9 +203,24 @@ struct CpuGetReady {
         size <= 0 || size > static_cast<int64_t>(CpuGetTicket::kCapacity) ||
         words[5] < 0 || words[6] < 0 ||
         words[6] > static_cast<int64_t>(kMaxKey) ||
-        words.size() != 7 + (static_cast<size_t>(words[6]) + 7) / 8 ||
+        lengths.size() > CpuGetTicket::kMaxRanges ||
+        words.size() !=
+            7 + (static_cast<size_t>(words[6]) + 7) / 8 + lengths.size() ||
         (seq == 0 ? (!words[5] || !words[6]) : (words[5] || words[6]))) {
       throw std::invalid_argument("Malformed CPU READY");
+    }
+    auto start = words.end() - lengths.size();
+    auto left = size;
+    for (size_t i = 0; i < lengths.size(); ++i) {
+      if (lengths[i] <= 0 || lengths[i] > left || start[i] < 0 ||
+          static_cast<uint64_t>(start[i]) >
+              CpuGetTicket::kDirectBytes - lengths[i]) {
+        throw std::invalid_argument("Invalid direct CPU range");
+      }
+      left -= lengths[i];
+    }
+    if (!lengths.empty() && left) {
+      throw std::invalid_argument("Incomplete CPU range list");
     }
     return {
         {seq,
@@ -184,7 +231,8 @@ struct CpuGetReady {
         static_cast<uint64_t>(words[5]),
         std::string(
             reinterpret_cast<const char*>(words.data() + 7),
-            static_cast<size_t>(words[6]))};
+            static_cast<size_t>(words[6])),
+        std::vector<int64_t>(start, words.end())};
   }
 };
 

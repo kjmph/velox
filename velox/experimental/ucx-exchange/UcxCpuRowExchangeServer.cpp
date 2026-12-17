@@ -533,7 +533,7 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
       return;
     }
     const bool pull = cpuRowFetchMode() == CpuRowFetchMode::Pull;
-    const bool needsGrant = pull && remoteMode_ != CpuGetMode::Get;
+    const bool needsGrant = pull && !cpuReadsRemote(remoteMode_);
     if (needsGrant && !fetchGate_.ready && !fetchReceive_) {
       receiveFetch();
     }
@@ -652,7 +652,9 @@ void UcxCpuRowExchangeServer::sendData(
     combinedBytes = firstChunk->numBytes;
     chunks.push_back(std::move(firstChunk));
     const auto targetBytes = cpuRowBundleTargetBytes();
-    while (combinedBytes < targetBytes) {
+    while (combinedBytes < targetBytes &&
+           (remoteMode_ != CpuGetMode::Direct ||
+            chunks.size() < CpuGetTicket::kMaxRanges)) {
       VELOX_CHECK_NOT_NULL(
           outputQueue_, "CPU row output queue is missing while bundling");
       auto extra = outputQueue_->tryGetData(partitionKey_.destination);
@@ -671,6 +673,7 @@ void UcxCpuRowExchangeServer::sendData(
     sendFinalMetadata(combinedBytes);
     return;
   }
+  std::vector<int64_t> offsets;
   if (remoteMode_ != CpuGetMode::Off) {
     auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
     VELOX_CHECK_NOT_NULL(arena);
@@ -682,14 +685,33 @@ void UcxCpuRowExchangeServer::sendData(
     }
     multiState->arena = arena;
     multiState->ticket = *ticket;
-    std::vector<const folly::IOBuf*> payloads;
-    for (const auto& chunk : chunks) {
-      payloads.push_back(chunk->data.get());
+    if (remoteMode_ == CpuGetMode::Direct) {
+      offsets.reserve(chunks.size());
+      for (const auto& chunk : chunks) {
+        const auto& page = chunk->directPage;
+        VELOX_CHECK_NOT_NULL(page);
+        VELOX_CHECK_GT(chunk->numBytes, 0);
+        const auto length = static_cast<size_t>(chunk->numBytes);
+        VELOX_CHECK_LE(length, page->capacity());
+        VELOX_CHECK_EQ(length, chunk->data->length());
+        VELOX_CHECK(chunk->data->data() == page->data());
+        arena->pin(*ticket, page);
+        offsets.push_back(page->offset(*arena->pool()));
+        multiState->frames.push_back(
+            CpuRowSendFrame{page->data(), length, nullptr, nullptr});
+      }
+      arena->directBytes += ticket->bytes;
+    } else {
+      std::vector<const folly::IOBuf*> payloads;
+      for (const auto& chunk : chunks) {
+        payloads.push_back(chunk->data.get());
+      }
+      auto* bytes = arena->data(*ticket);
+      copyCpuRowPayloads(payloads, std::span<uint8_t>(bytes, ticket->bytes));
+      multiState->frames.push_back(
+          CpuRowSendFrame{bytes, ticket->bytes, nullptr, nullptr});
+      arena->stagedBytes += ticket->bytes;
     }
-    auto* bytes = arena->data(*ticket);
-    copyCpuRowPayloads(payloads, std::span<uint8_t>(bytes, ticket->bytes));
-    multiState->frames.push_back(
-        CpuRowSendFrame{bytes, ticket->bytes, nullptr, nullptr});
     chunks.clear();
     ++arena->published;
   }
@@ -771,9 +793,10 @@ void UcxCpuRowExchangeServer::sendData(
   for (const auto& f : multiState->frames) {
     metadataMsg.frameSizes.push_back(static_cast<WireDataSizeType>(f.len));
   }
-  if (remoteMode_ == CpuGetMode::Get) {
-    metadataMsg.remainingBytes =
-        multiState->arena->ready(multiState->ticket).encode();
+  if (cpuReadsRemote(remoteMode_)) {
+    auto ready = multiState->arena->ready(multiState->ticket);
+    ready.offsets = std::move(offsets);
+    metadataMsg.remainingBytes = ready.encode();
     auto weak = weak_from_this();
     auto once = std::make_shared<CpuRowCallbackOnce>();
     // Install the reverse receive before READY can become visible. The
@@ -873,7 +896,7 @@ void UcxCpuRowExchangeServer::sendData(
 
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
   for (size_t frameIdx = 0;
-       remoteMode_ != CpuGetMode::Get && frameIdx < numFrames;
+       !cpuReadsRemote(remoteMode_) && frameIdx < numFrames;
        ++frameIdx) {
     auto& frame = multiState->frames[frameIdx];
     // Frames within one bundle share the same tag. UCX guarantees
@@ -1047,9 +1070,9 @@ void UcxCpuRowExchangeServer::sendComplete(
   auto state = std::static_pointer_cast<CpuRowMultiSendState>(arg);
   if (state->arena) {
     if (status != UCS_OK ||
-        (remoteMode_ == CpuGetMode::Get &&
+        (cpuReadsRemote(remoteMode_) &&
          !state->ticket.matches(state->release)) ||
-        !state->arena->slots.retire(state->ticket)) {
+        !state->arena->retire(state->ticket)) {
       ++state->arena->errors;
       sendFinalMetadata(-1);
       close();

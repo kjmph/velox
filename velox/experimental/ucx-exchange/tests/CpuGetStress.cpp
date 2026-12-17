@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
+#include "velox/experimental/ucx-exchange/CpuDirectPool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -89,18 +89,84 @@ void boundaries() {
   }
   check(!slots.active());
 }
+
+template <typename F>
+void mustThrow(F fn) {
+  try {
+    fn();
+  } catch (const std::logic_error&) {
+    return;
+  }
+  check(false);
+}
+
+void directBoundaries() {
+  constexpr size_t unit = CpuDirectPool::kUnit;
+  auto pool = std::make_shared<CpuDirectPool>(4 * unit);
+  auto first = pool->reserve(1);
+  auto second = pool->reserve(unit);
+  auto tail = pool->reserve(2 * unit);
+  check(first && second && tail && !pool->reserve(1));
+  check(
+      first->offset(*pool) == 0 && second->offset(*pool) == unit &&
+      tail->offset(*pool) == 2 * unit);
+  mustThrow([&] { pool->reserve(0); });
+  mustThrow([&] { pool->reserve(CpuGetTicket::kCapacity + 1); });
+  CpuDirectWriter writer(*first);
+  mustThrow([&] { writer.finish(); });
+  writer.append("0000data", 8);
+  writer.seek(0);
+  writer.append("test", 4);
+  mustThrow([&] { writer.finish(); });
+  mustThrow([&] { writer.seek(-1); });
+  mustThrow([&] { writer.seek(9); });
+  mustThrow([&] { writer.append("x", -1); });
+  mustThrow([&] { writer.append("x", unit); });
+  writer.seek(8);
+  check(writer.finish() == 8 && std::memcmp(first->data(), "testdata", 8) == 0);
+  auto retained = first;
+  first.reset();
+  second.reset();
+  check(!pool->reserve(2 * unit));
+  retained.reset();
+  tail.reset();
+  check(pool->reserve(4 * unit) != nullptr);
+
+  CpuGetSlots slots;
+  auto t = slots.reserve(0, 42).value();
+  auto words = CpuGetReady{t, 4096, "key", {0, unit}}.encode();
+  check(CpuGetReady::decode(words, 0, 42, {8, 34}).offsets.at(1) == unit);
+  invalid(words);
+  mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8}); });
+  mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 35}); });
+  mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 33}); });
+  mustThrow([&] { CpuGetReady::decode(words, 0, 42, {0, 42}); });
+  words.back() = CpuGetTicket::kDirectBytes - 33;
+  mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 34}); });
+  words.back() = -1;
+  mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 34}); });
+}
 } // namespace
 
 int main(int argc, char** argv) {
   boundaries();
+  directBoundaries();
   const size_t rounds = argc == 2 ? std::stoull(argv[1]) : 100000;
   check(rounds > 0 && rounds < CpuGetTicket::kMaxSequence);
   CpuGetSlots slots;
   std::array<std::atomic<bool>, CpuGetTicket::kCount> held{};
+  std::array<std::shared_ptr<CpuDirectPool::Page>, CpuGetTicket::kCount> pins{};
   for (auto& h : held) {
     h.store(false);
   }
   std::atomic<size_t> pending{0};
+  constexpr size_t unit = CpuDirectPool::kUnit;
+  constexpr size_t units = 128;
+  auto pool = std::make_shared<CpuDirectPool>(units * unit);
+  std::array<std::atomic<bool>, units> writing{};
+  for (auto& w : writing) {
+    w.store(false);
+  }
   std::array<CpuGetTicket, 8> tail{};
   std::vector<std::thread> threads;
   std::atomic<bool> stop{false};
@@ -109,13 +175,31 @@ int main(int argc, char** argv) {
       CpuGetTicket stale;
       for (size_t i = 0; i < rounds; ++i) {
         auto t = slots.reserve(i, 1 + i % 65536).value();
+        auto page = pool->reserve(1 + ((i * 257 + p * 19) % (4 * unit)));
+        check(page != nullptr);
+        const auto begin = page->offset(*pool) / unit;
+        const auto end = begin + page->capacity() / unit;
+        for (auto j = begin; j < end; ++j) {
+          check(!writing.at(j).exchange(true));
+        }
+        page->data()[0] = static_cast<uint8_t>(p);
+        page->data()[page->capacity() - 1] = static_cast<uint8_t>(i);
         check(!held.at(t.slot).exchange(true));
-        check(!slots.retire(stale));
+        check(!pins.at(t.slot));
+        pins[t.slot] = std::move(page);
+        check(!slots.retire(stale, []() noexcept { std::abort(); }));
         if (i % 64 == 0) {
           std::this_thread::yield();
         }
         check(held.at(t.slot).exchange(false));
-        check(slots.retire(t));
+        check(slots.retire(t, [&]() noexcept { page.swap(pins[t.slot]); }));
+        check(page != nullptr);
+        check(
+            page->data()[0] == p &&
+            page->data()[page->capacity() - 1] == static_cast<uint8_t>(i));
+        for (auto j = begin; j < end; ++j) {
+          check(writing.at(j).exchange(false));
+        }
         stale = t;
       }
       tail[p] = slots.reserve(0, 1).value();
@@ -150,7 +234,8 @@ int main(int argc, char** argv) {
     t.join();
   }
   check(wins == tail.size() && !slots.active());
+  check(pool->reserve(units * unit) != nullptr);
   std::cout
       << "PASS: " << rounds * tail.size()
-      << " concurrent reservations, stale releases, malformed READYs, capacity and final drain\n";
+      << " concurrent page and slot leases, backpatch, ranges, stale releases and final drain\n";
 }

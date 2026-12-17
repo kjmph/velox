@@ -18,6 +18,8 @@
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
+#include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetArena.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -28,6 +30,33 @@
 namespace facebook::velox::ucx_exchange {
 
 namespace {
+
+class CpuDirectOutputStream final : public OutputStream {
+ public:
+  CpuDirectOutputStream(
+      CpuDirectPool::Page& page,
+      OutputStreamListener* listener)
+      : OutputStream(listener), writer_(page) {}
+
+  void write(const char* data, std::streamsize n) override {
+    writer_.append(data, n);
+    if (listener_) {
+      listener_->onWrite(data, n);
+    }
+  }
+  std::streampos tellp() const override {
+    return static_cast<std::streamoff>(writer_.position());
+  }
+  void seekp(std::streampos pos) override {
+    writer_.seek(static_cast<std::streamoff>(pos));
+  }
+  size_t finish() const {
+    return writer_.finish();
+  }
+
+ private:
+  CpuDirectWriter writer_;
+};
 
 class UcxRetainedStreamArena final : public StreamArena {
  public:
@@ -253,6 +282,10 @@ class UcxVectorStreamGroup final {
     if (retainMemory) {
       retainedArena_ = std::make_unique<UcxRetainedStreamArena>(
           pool, retainMemory, maxRetainedBytes);
+    } else if (cpuGetMode() == CpuGetMode::Direct) {
+      // Use the normal scratch arena, but keep the serializer directly so
+      // we can ask for its wire size bound without materializing an IOBuf.
+      directArena_ = std::make_unique<StreamArena>(pool);
     } else {
       stock_ = std::make_unique<VectorStreamGroup>(pool, serde_);
     }
@@ -267,7 +300,10 @@ class UcxVectorStreamGroup final {
       return;
     }
     serializer_ = serde_->createIterativeSerializer(
-        type, numRows, retainedArena_.get(), options);
+        type,
+        numRows,
+        directArena_ ? directArena_.get() : retainedArena_.get(),
+        options);
   }
 
   void append(
@@ -301,10 +337,21 @@ class UcxVectorStreamGroup final {
   }
 
   size_t size() const {
+    if (directArena_) {
+      return directArena_->size();
+    }
     return stock_ != nullptr ? stock_->size() : retainedArena_->size();
   }
 
+  size_t maxSerializedSize() const {
+    VELOX_CHECK_NOT_NULL(serializer_);
+    return serializer_->maxSerializedSize();
+  }
+
   memory::MemoryPool* pool() const {
+    if (directArena_) {
+      return directArena_->pool();
+    }
     return stock_ != nullptr ? stock_->pool() : retainedArena_->pool();
   }
 
@@ -317,11 +364,16 @@ class UcxVectorStreamGroup final {
     // hold raw ByteRanges into the arena; no old stream state is reused after
     // flush.
     serializer_.reset();
-    retainedArena_->resetForReuse();
+    if (directArena_) {
+      directArena_->clear();
+    } else {
+      retainedArena_->resetForReuse();
+    }
   }
 
  private:
   std::unique_ptr<VectorStreamGroup> stock_;
+  std::unique_ptr<StreamArena> directArena_;
   std::unique_ptr<UcxRetainedStreamArena> retainedArena_;
   VectorSerde* serde_{nullptr};
   std::unique_ptr<IterativeVectorSerializer> serializer_;
@@ -462,6 +514,28 @@ BlockingReason UcxCpuRowPartitionedOutput::Destination::flush(
   // PartitionedOutput path even though CPU UCX uses a different queue manager.
   auto listener =
       exec::DefaultOutputBufferManager::getInstanceRef()->newListener();
+  if (cpuGetMode() == CpuGetMode::Direct) {
+    auto communicator = Communicator::getInstance();
+    VELOX_CHECK(communicator->progressReady(), "CPU GET pool not ready");
+    auto arena = communicator->cpuGetArena(0);
+    VELOX_CHECK_NOT_NULL(arena);
+    VELOX_CHECK_NOT_NULL(arena->pool());
+    auto page = arena->pool()->reserve(current_->maxSerializedSize());
+    if (!page) {
+      ++arena->errors;
+      VELOX_FAIL("CPU direct GET page pool exhausted; benchmark invalid");
+    }
+    CpuDirectOutputStream stream(*page, listener.get());
+    current_->flush(&stream);
+    const auto size = stream.finish();
+    clearVectorStreamGroup();
+    auto payload = std::make_unique<UcxCpuRowPayload>();
+    // The payload owns this view through local send completion. For remote
+    // readers the arena additionally pins the page until a matching RELEASE.
+    payload->data = folly::IOBuf::wrapBuffer(page->data(), size);
+    payload->directPage = std::move(page);
+    return enqueuePayload(std::move(payload), size);
+  }
   IOBufOutputStream stream(*current_->pool(), listener.get(), initialSize);
   current_->flush(&stream);
   clearVectorStreamGroup();

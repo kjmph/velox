@@ -41,6 +41,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/CpuDispatchProbe.h"
+#include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/CpuRowFetch.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowAcceptor.h"
@@ -397,6 +398,17 @@ void Communicator::runImpl() {
 #endif
 
   const bool blockingMode = UcxConfigView::ucxxBlockingPolling();
+  bool mapped = false;
+#ifndef VELOX_ENABLE_CUDF
+  mapped = cpuGetMode() != CpuGetMode::Off;
+  if (mapped) {
+    VELOX_CHECK(
+        progressLayout_.enabled() && progressLayout_.size() == 4 &&
+            !progressLayout_.dedicatedShm() && !blockingMode &&
+            cpuRowFetchWireMode(true) >= 0xa1,
+        "Mapped CPU tests require four polling lanes and pull/4");
+  }
+#endif
   for (size_t i = 0; i < progressLayout_.size(); ++i) {
     auto& lane = lanes_[i];
     lane.owner = this;
@@ -408,9 +420,14 @@ void Communicator::runImpl() {
     } else {
       // Keep wakeup enabled so external signals can interrupt a blocking worker
       // and so ucxx can wake the progress thread when needed.
-      lane.context = ucxx::contextBuilder(
-                         UCP_FEATURE_TAG | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP)
-                         .build();
+      uint64_t features = UCP_FEATURE_TAG | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP;
+      if (mapped) {
+        features |= UCP_FEATURE_RMA;
+      }
+      lane.context = ucxx::contextBuilder(features).build();
+      if (mapped) {
+        lane.arena = std::make_shared<CpuGetArena>(lane.context);
+      }
     }
 
     // UCXX progress runs on a dedicated thread below, while exchange state
@@ -592,6 +609,14 @@ void Communicator::runImpl() {
   uint64_t binStart = probe ? CpuDispatchProbe::nowNs() : 0;
   auto poolTick = std::chrono::steady_clock::now();
   uint64_t poolSeq = 0;
+  auto remoteTick = poolTick;
+  uint64_t remoteSeq = 0;
+  const bool remoteTest = std::getenv("VELOX_UCX_CPU_REMOTE_V1") != nullptr;
+  if (remoteTest) {
+    LOG(INFO) << "VERA_REMOTE_V1 " << ::getpid() << " "
+              << static_cast<int>(cpuGetMode()) << " "
+              << (mapped ? progressLayout_.size() : 0);
+  }
 #if defined(__linux__) && !defined(VELOX_ENABLE_CUDF)
   if (std::getenv("VELOX_UCX_CPU_DISPATCH_PROBE")) {
     LOG(INFO) << "VQ18_DISPATCH_V1 start " << ::getpid() << ' '
@@ -603,6 +628,22 @@ void Communicator::runImpl() {
     try {
       // Periodic heartbeat for diagnostic logging.
       auto now = std::chrono::steady_clock::now();
+      if (mapped && now - remoteTick >= std::chrono::seconds(1)) {
+        remoteTick = now;
+        uint64_t pub = 0, rel = 0, rx = 0, bytes = 0, errors = 0, live = 0;
+        for (size_t i = 0; i < progressLayout_.size(); ++i) {
+          auto& arena = *lanes_[i].arena;
+          pub += arena.published.load();
+          rel += arena.retired.load();
+          rx += arena.received.load();
+          bytes += arena.bytes.load();
+          errors += arena.errors.load();
+          live += arena.slots.active();
+        }
+        LOG(INFO) << "VERA_RMA_COUNTS_V1 " << ::getpid() << " " << ++remoteSeq
+                  << " " << pub << " " << rel << " " << rx << " " << bytes
+                  << " " << errors << " " << live;
+      }
       if (framePool_.enabled() && now - poolTick >= std::chrono::seconds(1)) {
         poolTick = now;
         const auto rx = framePool_.stats(CpuFramePool::Kind::Receive);

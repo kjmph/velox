@@ -1,0 +1,191 @@
+/*
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace facebook::velox::ucx_exchange {
+
+// Only affects cross-host CPU streams. v1 uses pull depth four and reserves
+// separate handshake bytes outside the existing 0..5 FETCH encodings.
+enum class CpuGetMode : uint8_t { Off = 0, RegisteredTag = 1, Get = 2 };
+
+inline CpuGetMode cpuGetMode() {
+  static const auto mode = [] {
+    const auto* raw = std::getenv("VELOX_UCX_CPU_REMOTE_V1");
+    if (!raw) {
+      return CpuGetMode::Off;
+    }
+    std::string_view text(raw);
+    constexpr auto ws = " \t\r\n\v\f";
+    const auto i = text.find_first_not_of(ws);
+    if (i != text.npos) {
+      text = text.substr(i, text.find_last_not_of(ws) - i + 1);
+    }
+    if (text == "tag") {
+      return CpuGetMode::Off;
+    }
+    if (text == "mapped") {
+      return CpuGetMode::RegisteredTag;
+    }
+    if (text == "get") {
+      return CpuGetMode::Get;
+    }
+    throw std::invalid_argument("Expected CPU remote mode tag, mapped or get");
+  }();
+  return mode;
+}
+
+// Both peers in this experiment are 64-bit, same-endian, same build.
+// The release tag selects a stream and sequence; the body also binds it to
+// one specific publication. Never accept a short (zero-filled) release.
+struct CpuGetTicket {
+  uint32_t sequence{0};
+  uint32_t slot{0};
+  uint64_t generation{0};
+  uint64_t bytes{0};
+  uint64_t seal{0};
+
+  static constexpr uint64_t kSeal = 0x7652413147455431ULL;
+  static constexpr uint64_t kCapacity = 64ULL << 20;
+  static constexpr uint32_t kCount = 32;
+  static constexpr uint32_t kMaxSequence = 0x00ffffff;
+  static constexpr uint64_t kArena = kCount * kCapacity;
+
+  uint64_t offset() const {
+    return slot * kCapacity;
+  }
+  bool valid(uint32_t seq, uint64_t size) const {
+    return seal == kSeal && sequence == seq && seq < kMaxSequence &&
+        slot < kCount && generation && generation <= INT64_MAX && bytes > 0 &&
+        bytes <= kCapacity && bytes == size;
+  }
+  bool matches(const CpuGetTicket& other) const {
+    return other.valid(sequence, bytes) && slot == other.slot &&
+        generation == other.generation && seal == kSeal;
+  }
+  uint64_t tag(uint32_t hash) const {
+    return (static_cast<uint64_t>(hash) << 32) | 0x0a000000ULL | sequence;
+  }
+};
+static_assert(sizeof(CpuGetTicket) == 32);
+
+// A fixed pool per progress lane, not per peer or SQL task. Reserve before
+// writing and retire only after validated RELEASE (or local tagged completion).
+// Exhaustion fails the experiment, never falls back or recycles live bytes.
+class CpuGetSlots {
+ public:
+  std::optional<CpuGetTicket> reserve(uint32_t seq, uint64_t bytes) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+      if (!slots_[i].generation) {
+        CpuGetTicket ticket{seq, i, next_, bytes, CpuGetTicket::kSeal};
+        if (!ticket.valid(seq, bytes)) {
+          throw std::invalid_argument("Invalid CPU publication");
+        }
+        ++next_;
+        slots_[i] = ticket;
+        ++active_;
+        return ticket;
+      }
+    }
+    return std::nullopt;
+  }
+  bool retire(const CpuGetTicket& ticket) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (ticket.slot >= slots_.size() || !slots_[ticket.slot].matches(ticket)) {
+      return false;
+    }
+    slots_[ticket.slot] = {};
+    --active_;
+    return true;
+  }
+  uint32_t active() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return active_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::array<CpuGetTicket, CpuGetTicket::kCount> slots_{};
+  uint64_t next_{1};
+  uint32_t active_{0};
+};
+
+// The previously empty data-only remainingBytes field carries the descriptor.
+// Each stream sends the packed key/base on its first nonempty READY only.
+struct CpuGetReady {
+  CpuGetTicket ticket;
+  uint64_t base{0};
+  std::string key;
+
+  static constexpr size_t kMaxKey = 8192;
+  std::vector<int64_t> encode() const {
+    if (key.size() > kMaxKey || base > INT64_MAX) {
+      throw std::invalid_argument("Invalid CPU arena address/key size");
+    }
+    std::vector<int64_t> words{
+        static_cast<int64_t>(ticket.seal),
+        ticket.sequence,
+        ticket.slot,
+        static_cast<int64_t>(ticket.generation),
+        static_cast<int64_t>(ticket.bytes),
+        static_cast<int64_t>(base),
+        static_cast<int64_t>(key.size())};
+    if (!key.empty()) {
+      const auto bytes = static_cast<uint32_t>(key.size());
+      words.resize(7 + (bytes + 7) / 8);
+      std::memcpy(words.data() + 7, key.data(), bytes);
+    }
+    return words;
+  }
+  static CpuGetReady
+  decode(const std::vector<int64_t>& words, uint32_t seq, int64_t size) {
+    if (words.size() < 7 ||
+        words[0] != static_cast<int64_t>(CpuGetTicket::kSeal) ||
+        words[1] != seq || seq >= CpuGetTicket::kMaxSequence || words[2] < 0 ||
+        words[2] >= CpuGetTicket::kCount || words[3] <= 0 || words[4] != size ||
+        size <= 0 || size > static_cast<int64_t>(CpuGetTicket::kCapacity) ||
+        words[5] < 0 || words[6] < 0 ||
+        words[6] > static_cast<int64_t>(kMaxKey) ||
+        words.size() != 7 + (static_cast<size_t>(words[6]) + 7) / 8 ||
+        (seq == 0 ? (!words[5] || !words[6]) : (words[5] || words[6]))) {
+      throw std::invalid_argument("Malformed CPU READY");
+    }
+    return {
+        {seq,
+         static_cast<uint32_t>(words[2]),
+         static_cast<uint64_t>(words[3]),
+         static_cast<uint64_t>(size),
+         CpuGetTicket::kSeal},
+        static_cast<uint64_t>(words[5]),
+        std::string(
+            reinterpret_cast<const char*>(words.data() + 7),
+            static_cast<size_t>(words[6]))};
+  }
+};
+
+} // namespace facebook::velox::ucx_exchange

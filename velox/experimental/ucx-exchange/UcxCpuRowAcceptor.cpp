@@ -103,7 +103,8 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
     CpuRowDataEndpointMode dataEndpointMode,
     std::string_view serverWorkerAddress,
     uint32_t serverHostIdHash,
-    uint8_t progress) {
+    uint8_t progress,
+    uint8_t flow) {
   VELOX_CHECK_LE(
       serverWorkerAddress.size(),
       kMaxCpuRowWorkerAddressBytes,
@@ -115,7 +116,7 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
       sizeof(CpuRowHandshakeResponseHeader) + serverWorkerAddress.size());
   CpuRowHandshakeResponseHeader header;
   header.status = status;
-  header.reserved[0] = cpuRowFetchWireMode();
+  header.reserved[0] = flow;
   header.reserved[1] = progress;
   header.dataEndpointMode = dataEndpointMode;
   header.serverWorkerAddressBytes =
@@ -216,10 +217,10 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   // Do not silently benchmark a bootstrap fallback on the dedicated lane.
   const bool dataPathMatches = !layout.dedicatedShm() || !sameHost ||
       dataEndpointMode == CpuRowDataEndpointMode::kSameHostWorkerAddress;
-  if (progressMatches && dataPathMatches &&
-      parsedHandshake.fetchMode == cpuRowFetchWireMode()) {
-    auto exchangeServer =
-        UcxCpuRowExchangeServer::create(communicator, dataEpRef, key, true);
+  const auto flow = cpuRowFetchWireMode(!sameHost);
+  if (progressMatches && dataPathMatches && parsedHandshake.fetchMode == flow) {
+    auto exchangeServer = UcxCpuRowExchangeServer::create(
+        communicator, dataEpRef, key, true, !sameHost);
     exchangeServer->postDataEndpointAckReceive();
     exchangeServer->postAbortReceive();
     dataEpRef->addCommElem(exchangeServer);
@@ -250,7 +251,8 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
       responseStatus == CpuRowHandshakeResponseStatus::kAccepted
           ? communicator->getHostIdHash()
           : 0,
-      progress);
+      progress,
+      flow);
 
   uint64_t responseTag = getHandshakeResponseTag(fnv1a_32(key.toString()));
   // Keep the control-plane response on the listener endpoint that received the

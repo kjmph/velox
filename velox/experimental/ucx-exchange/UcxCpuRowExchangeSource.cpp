@@ -28,6 +28,7 @@
 #include <vector>
 #include "velox/common/EnumDefine.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
 
 using namespace facebook::velox::exec;
@@ -383,6 +384,12 @@ void UcxCpuRowExchangeSource::cleanUp() {
     if (fetchSend_) {
       communicator_->deferRequestCleanup(std::move(fetchSend_));
     }
+    // GETs and RELEASE sends are never passed to tag cancellation.
+    for (auto& request : remoteRequests_) {
+      communicator_->deferRequestCleanup(std::move(request));
+    }
+    remoteRequests_.clear();
+    remoteKey_.reset();
     if (abortRequest_) {
       communicator_->deferRequestCleanup(std::move(abortRequest_));
     }
@@ -583,9 +590,9 @@ void UcxCpuRowExchangeSource::sendHandshake() {
       workerAddress.size());
 
   CpuRowHandshakeHeader header{};
-  const auto flow = cpuRowFetchWireMode();
   const auto& layout = communicator_->progressLayout();
   const auto target = layout.route(host_, port_);
+  const auto flow = cpuRowFetchWireMode(target.crossHost);
   if (layout.enabled()) {
     header.headerSize += 2;
   } else if (flow != 0) {
@@ -816,7 +823,7 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   handshakeAccepted_ = true;
   const auto& layout = communicator_->progressLayout();
   const auto target = layout.route(host_, port_);
-  if (response.fetchMode != cpuRowFetchWireMode() ||
+  if (response.fetchMode != cpuRowFetchWireMode(target.crossHost) ||
       response.progress != layout.receipt(target.remote) ||
       endpointRef_->progressLane != target.local ||
       (layout.dedicatedShm() && !target.crossHost &&
@@ -835,6 +842,7 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   }
   if (target.crossHost) {
     remoteProgressLane_ = static_cast<int>(endpointRef_->progressLane);
+    remoteMode_ = cpuGetMode();
   }
   // Both the bootstrap and same-host data paths are READY-gated. Post the
   // first metadata receive before sending this ACK so the producer can never
@@ -1108,7 +1116,8 @@ void UcxCpuRowExchangeSource::postReceiveWindow() {
     auto sequenceNumber = nextMetadataSequence_++;
     inFlightSequences_.insert(sequenceNumber);
     getMetadata(sequenceNumber);
-    if (cpuRowFetchMode() == CpuRowFetchMode::Pull) {
+    if (cpuRowFetchMode() == CpuRowFetchMode::Pull &&
+        remoteMode_ != CpuGetMode::Get) {
       sendFetch(sequenceNumber);
     }
   }
@@ -1324,6 +1333,58 @@ void UcxCpuRowExchangeSource::startDataReceive(
   if (ptr->metadataNs) {
     ptr->postNs = CpuRowBundleObservation::now();
   }
+  if (remoteMode_ == CpuGetMode::Get) {
+    try {
+      VELOX_CHECK_EQ(numFrames, 1);
+      auto ready = CpuGetReady::decode(
+          ptr->metadata.remainingBytes, sequenceNumber, totalFrameBytes);
+      if (sequenceNumber == 0) {
+        remoteKey_ =
+            std::make_shared<CpuGetRemote>(endpointRef_->endpoint_, ready);
+      }
+      VELOX_CHECK_NOT_NULL(remoteKey_);
+      ptr->ticket = ready.ticket;
+      ptr->remote = remoteKey_;
+      ptr->metadata.remainingBytes.clear();
+      auto request =
+          ptr->remote->read(ptr->frameBufs.at(0).get(), ptr->ticket)
+              .pythonFuture(false)
+              .callbackFunction(
+                  [weak, sequenceNumber](
+                      ucs_status_t status, std::shared_ptr<void> arg) {
+                    auto data = std::static_pointer_cast<DataAndMetadata>(arg);
+                    const auto result = data->completion->complete(0, status);
+                    if (result.state ==
+                        CpuRowFrameCompletionTracker::State::kDuplicate) {
+                      return;
+                    }
+                    if (data->metadataNs) {
+                      data->lastFrameNs = CpuRowBundleObservation::now();
+                    }
+                    if (auto self = weak.lock()) {
+                      self->enqueueStateEvent(
+                          self,
+                          [raw = self.get(),
+                           sequenceNumber,
+                           status,
+                           arg = std::move(arg)]() mutable {
+                            raw->onData(sequenceNumber, status, std::move(arg));
+                          });
+                    }
+                  })
+              .callbackData(ptr)
+              .build();
+      remoteRequests_.push_back(std::move(request));
+      if (getState() != ReceiverState::DrainingAfterAbort) {
+        pullWindow_.framesPosted(sequenceNumber);
+      }
+    } catch (const std::exception& e) {
+      queue_->setError(fmt::format("CPU READY/GET failed: {}", e.what()));
+      deliverEndMarker();
+      setState(ReceiverState::Done);
+    }
+    return;
+  }
   for (size_t i = 0; i < numFrames; ++i) {
     auto req =
         endpointRef_->endpoint_
@@ -1406,6 +1467,31 @@ void UcxCpuRowExchangeSource::onData(
   } else {
     auto ptr = std::static_pointer_cast<DataAndMetadata>(arg);
     VELOX_CHECK_EQ(ptr->sequenceNumber, sequenceNumber);
+    if (remoteMode_ != CpuGetMode::Off) {
+      auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
+      VELOX_CHECK_NOT_NULL(arena);
+      ++arena->received;
+      arena->bytes += ptr->metadata.dataSizeBytes;
+      if (remoteMode_ == CpuGetMode::Get) {
+        // Completed into receiver-owned storage, even during abort drain.
+        auto release = std::make_shared<CpuGetTicket>(ptr->ticket);
+        auto request = endpointRef_->endpoint_
+                           ->tagSendBuilder(
+                               release.get(),
+                               sizeof(*release),
+                               ucxx::Tag{release->tag(partitionKeyHash_)})
+                           .pythonFuture(false)
+                           .callbackFunction(
+                               [arena](ucs_status_t rc, std::shared_ptr<void>) {
+                                 if (rc != UCS_OK) {
+                                   ++arena->errors;
+                                 }
+                               })
+                           .callbackData(release)
+                           .build();
+        remoteRequests_.push_back(std::move(request));
+      }
+    }
 
     if (getState() == ReceiverState::DrainingAfterAbort) {
       // UCX has finished writing every advertised frame. Drop the payload,

@@ -35,6 +35,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -93,7 +94,13 @@ inline uint32_t cpuRowFetchDepth() {
   return depth;
 }
 
-inline uint8_t cpuRowFetchWireMode() {
+inline uint8_t cpuRowFetchWireMode(bool remote = false) {
+  if (remote && cpuGetMode() != CpuGetMode::Off) {
+    if (cpuRowFetchMode() != CpuRowFetchMode::Pull || cpuRowFetchDepth() != 4) {
+      throw std::invalid_argument("CPU mapped mode requires pull/4");
+    }
+    return 0xa0 | static_cast<uint8_t>(cpuGetMode());
+  }
   return static_cast<uint8_t>(cpuRowFetchMode()) + cpuRowFetchDepth() - 1;
 }
 

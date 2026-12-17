@@ -62,7 +62,8 @@ class UcxCpuRowExchangeServer
       const std::shared_ptr<Communicator> communicator,
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
-      bool waitForDataEndpointAck = false);
+      bool waitForDataEndpointAck = false,
+      bool remote = false);
 
   void process() override;
 
@@ -112,7 +113,8 @@ class UcxCpuRowExchangeServer
       const std::shared_ptr<Communicator> communicator,
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
-      bool waitForDataEndpointAck);
+      bool waitForDataEndpointAck,
+      bool remote);
 
   std::shared_ptr<UcxCpuRowExchangeServer> getSelfPtr();
 
@@ -177,6 +179,8 @@ class UcxCpuRowExchangeServer
   bool waitForDataEndpointAck_{false};
   bool dataEndpointAckReceived_{false};
   CpuRowFetchGate fetchGate_;
+  const CpuGetMode remoteMode_;
+  std::vector<std::shared_ptr<ucxx::Request>> releases_;
   int64_t readySinceNs_{0}, grantWaitNs_{0};
   std::shared_ptr<ucxx::Request> fetchReceive_;
   bool hasPendingData_{false};

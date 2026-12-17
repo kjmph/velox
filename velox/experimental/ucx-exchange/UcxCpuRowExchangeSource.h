@@ -22,6 +22,7 @@
 #include "velox/exec/Exchange.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
@@ -34,6 +35,8 @@
 /// delivery over UCX.
 
 namespace facebook::velox::ucx_exchange {
+
+class CpuGetRemote;
 
 class UcxCpuRowExchangeSource
     : public CommElement,
@@ -124,6 +127,8 @@ class UcxCpuRowExchangeSource
     int64_t postNs{0};
     int64_t lastFrameNs{0};
     UcxCpuRowMetadataMsg metadata;
+    CpuGetTicket ticket;
+    std::shared_ptr<CpuGetRemote> remote;
     std::vector<std::shared_ptr<uint8_t>> frameBufs;
     std::unique_ptr<CpuRowFrameCompletionTracker> completion;
   };
@@ -228,6 +233,9 @@ class UcxCpuRowExchangeSource
   bool cleanupStarted_{false};
   bool handshakeAccepted_{false};
   int remoteProgressLane_{-1};
+  CpuGetMode remoteMode_{CpuGetMode::Off};
+  std::shared_ptr<CpuGetRemote> remoteKey_;
+  std::vector<std::shared_ptr<ucxx::Request>> remoteRequests_;
   bool abortSent_{false};
   bool atEnd_{false};
   uint32_t endSequence_{0};

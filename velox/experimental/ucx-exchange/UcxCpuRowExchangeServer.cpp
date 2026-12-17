@@ -25,6 +25,7 @@
 #include <string_view>
 #include "velox/common/EnumDefine.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
 #include "velox/experimental/ucx-exchange/CpuRowPayloadCopy.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
@@ -87,6 +88,9 @@ struct CpuRowSendFrame {
 // completion invokes sendComplete. `frames` keeps every byte UCX is reading
 // from alive across the whole bundle's DMA.
 struct CpuRowMultiSendState {
+  std::shared_ptr<CpuGetArena> arena;
+  CpuGetTicket ticket;
+  CpuGetTicket release;
   CpuRowSlotTrace::Row trace{};
   std::vector<CpuRowSendFrame> frames;
   std::unique_ptr<CpuRowFrameCompletionTracker> completion;
@@ -139,11 +143,13 @@ UcxCpuRowExchangeServer::UcxCpuRowExchangeServer(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool waitForDataEndpointAck)
+    bool waitForDataEndpointAck,
+    bool remote)
     : CommElement(communicator, endpointRef, true),
       partitionKey_(key),
       partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
       waitForDataEndpointAck_(waitForDataEndpointAck),
+      remoteMode_(remote ? cpuGetMode() : CpuGetMode::Off),
       queueMgr_(UcxCpuRowOutputQueueManager::getInstanceRef()) {
   setState(ServerState::Created);
 }
@@ -153,9 +159,10 @@ std::shared_ptr<UcxCpuRowExchangeServer> UcxCpuRowExchangeServer::create(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool waitForDataEndpointAck) {
+    bool waitForDataEndpointAck,
+    bool remote) {
   return std::shared_ptr<UcxCpuRowExchangeServer>(new UcxCpuRowExchangeServer(
-      communicator, endpointRef, key, waitForDataEndpointAck));
+      communicator, endpointRef, key, waitForDataEndpointAck, remote));
 }
 
 void UcxCpuRowExchangeServer::process() {
@@ -266,6 +273,9 @@ void UcxCpuRowExchangeServer::close() {
     dataRequests_.clear();
 
     std::vector<std::shared_ptr<ucxx::Request>> receiveRequests;
+    // Only RELEASE tag receives are cancellable. Live exports without
+    // successful retirements stay quarantined in the lane.
+    receiveRequests.swap(releases_);
     if (fetchReceive_) {
       receiveRequests.push_back(std::move(fetchReceive_));
     }
@@ -523,7 +533,8 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
       return;
     }
     const bool pull = cpuRowFetchMode() == CpuRowFetchMode::Pull;
-    if (pull && !fetchGate_.ready && !fetchReceive_) {
+    const bool needsGrant = pull && remoteMode_ != CpuGetMode::Get;
+    if (needsGrant && !fetchGate_.ready && !fetchReceive_) {
       receiveFetch();
     }
     if (pull && !hasPendingData_ && !waitingForData_) {
@@ -539,7 +550,7 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
         return;
       }
     }
-    if (pull && (!hasPendingData_ || !fetchGate_.ready)) {
+    if (pull && (!hasPendingData_ || (needsGrant && !fetchGate_.ready))) {
       if (slotTrace_.on && hasPendingData_ && pendingData_ && !readySinceNs_) {
         readySinceNs_ = CpuRowSlotTrace::now();
       }
@@ -551,7 +562,7 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
         // committed send completes. Keep the EOS grant until then.
         return;
       }
-      if (pull) {
+      if (needsGrant) {
         const bool hadGrant = fetchGate_.consume();
         VELOX_CHECK(hadGrant, "CPU response without a FETCH");
       }
@@ -660,6 +671,28 @@ void UcxCpuRowExchangeServer::sendData(
     sendFinalMetadata(combinedBytes);
     return;
   }
+  if (remoteMode_ != CpuGetMode::Off) {
+    auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
+    VELOX_CHECK_NOT_NULL(arena);
+    auto ticket = arena->slots.reserve(sequenceNumber_, combinedBytes);
+    if (!ticket) {
+      ++arena->errors;
+      sendFinalMetadata(-1);
+      return;
+    }
+    multiState->arena = arena;
+    multiState->ticket = *ticket;
+    std::vector<const folly::IOBuf*> payloads;
+    for (const auto& chunk : chunks) {
+      payloads.push_back(chunk->data.get());
+    }
+    auto* bytes = arena->data(*ticket);
+    copyCpuRowPayloads(payloads, std::span<uint8_t>(bytes, ticket->bytes));
+    multiState->frames.push_back(
+        CpuRowSendFrame{bytes, ticket->bytes, nullptr, nullptr});
+    chunks.clear();
+    ++arena->published;
+  }
   const uint32_t sequenceNumber = sequenceNumber_++;
 
   // Pack chunks into ~kFrameTargetBytes frames:
@@ -738,7 +771,39 @@ void UcxCpuRowExchangeServer::sendData(
   for (const auto& f : multiState->frames) {
     metadataMsg.frameSizes.push_back(static_cast<WireDataSizeType>(f.len));
   }
-  metadataMsg.remainingBytes = {};
+  if (remoteMode_ == CpuGetMode::Get) {
+    metadataMsg.remainingBytes =
+        multiState->arena->ready(multiState->ticket).encode();
+    auto weak = weak_from_this();
+    auto once = std::make_shared<CpuRowCallbackOnce>();
+    // Install the reverse receive before READY can become visible. The
+    // completion that replenishes a slot is RELEASE, never metadata send.
+    auto receive =
+        endpointRef_->endpoint_
+            ->tagRecvBuilder(
+                &multiState->release,
+                sizeof(CpuGetTicket),
+                ucxx::Tag{multiState->ticket.tag(partitionKeyHash_)},
+                ucxx::TagMaskFull)
+            .pythonFuture(false)
+            .callbackFunction([weak, once](
+                                  ucs_status_t status,
+                                  std::shared_ptr<void> arg) {
+              if (!once->tryClaim()) {
+                return;
+              }
+              if (auto self = weak.lock()) {
+                self->enqueueStateEvent(
+                    self,
+                    [raw = self.get(), status, arg = std::move(arg)]() mutable {
+                      raw->sendComplete(status, std::move(arg));
+                    });
+              }
+            })
+            .callbackData(multiState)
+            .build();
+    releases_.push_back(std::move(receive));
+  }
   metadataMsg.atEnd = false;
 
   auto [serializedMetadata, serMetaSize] = metadataMsg.serialize();
@@ -807,7 +872,9 @@ void UcxCpuRowExchangeServer::sendData(
   }
 
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
-  for (size_t frameIdx = 0; frameIdx < numFrames; ++frameIdx) {
+  for (size_t frameIdx = 0;
+       remoteMode_ != CpuGetMode::Get && frameIdx < numFrames;
+       ++frameIdx) {
     auto& frame = multiState->frames[frameIdx];
     // Frames within one bundle share the same tag. UCX guarantees
     // FIFO order on a (sender, receiver, tag) triple, so the
@@ -978,6 +1045,19 @@ void UcxCpuRowExchangeServer::sendComplete(
     return;
   }
   auto state = std::static_pointer_cast<CpuRowMultiSendState>(arg);
+  if (state->arena) {
+    if (status != UCS_OK ||
+        (remoteMode_ == CpuGetMode::Get &&
+         !state->ticket.matches(state->release)) ||
+        !state->arena->slots.retire(state->ticket)) {
+      ++state->arena->errors;
+      sendFinalMetadata(-1);
+      close();
+      return;
+    }
+    ++state->arena->retired;
+    state->arena.reset();
+  }
   VELOX_CHECK_GT(inFlightSends_, 0, "sendComplete without in-flight send");
   --inFlightSends_;
   if (slotTrace_.on && status == UCS_OK) {

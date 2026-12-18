@@ -20,6 +20,7 @@
 #include <cstdint>
 #include "velox/common/memory/ByteStream.h"
 #include "velox/exec/Operator.h"
+#include "velox/experimental/ucx-exchange/CpuDirectPool.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowOutputQueueManager.h"
 #include "velox/vector/VectorStream.h"
 
@@ -64,7 +65,7 @@ class UcxCpuRowPartitionedOutput : public exec::Operator {
   RowVectorPtr getOutput() override;
 
   bool needsInput() const override {
-    return true;
+    return !input_ && !noMoreInput_;
   }
 
   exec::BlockingReason isBlocked(ContinueFuture* future) override;
@@ -124,7 +125,12 @@ class UcxCpuRowPartitionedOutput : public exec::Operator {
     /// must block.
     exec::BlockingReason flush(
         const std::function<void()>& bufferReleaseFn,
-        ContinueFuture* future);
+        ContinueFuture* future,
+        bool checkQueue = true);
+
+    bool waitingForPage() const {
+      return pendingPage_ != nullptr;
+    }
 
     bool isFinished() const {
       return finished_;
@@ -162,6 +168,7 @@ class UcxCpuRowPartitionedOutput : public exec::Operator {
     vector_size_t rowIdx_{0};
 
     std::unique_ptr<UcxVectorStreamGroup> current_;
+    std::shared_ptr<CpuDirectPool::Page> pendingPage_;
     bool needsStreamTreeRecreation_{false};
     bool finished_{false};
 
@@ -196,6 +203,9 @@ class UcxCpuRowPartitionedOutput : public exec::Operator {
   exec::BlockingReason blockingReason_{exec::BlockingReason::kNotBlocked};
   ContinueFuture future_;
   bool finished_{false};
+  // A normal flush can have consumed the last input row but not yet
+  // serialized it. Retry this destination before accepting any other work.
+  Destination* pendingDestination_{nullptr};
 
   std::vector<vector_size_t*> sizePointers_;
   std::vector<vector_size_t> rowSize_;

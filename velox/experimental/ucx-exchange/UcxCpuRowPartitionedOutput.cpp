@@ -478,7 +478,8 @@ BlockingReason UcxCpuRowPartitionedOutput::Destination::advance(
 
 BlockingReason UcxCpuRowPartitionedOutput::Destination::flush(
     const std::function<void()>& bufferReleaseFn,
-    ContinueFuture* future) {
+    ContinueFuture* future,
+    bool checkQueue) {
   if (!current_ || rowsInCurrent_ == 0) {
     return BlockingReason::kNotBlocked;
   }
@@ -502,7 +503,7 @@ BlockingReason UcxCpuRowPartitionedOutput::Destination::flush(
     outputQueue->enqueue(destination_, std::move(payload), flushedRows);
     recordEnqueued_(flushedBytes, flushedRows);
 
-    if (future == nullptr) {
+    if (!checkQueue || future == nullptr) {
       return BlockingReason::kNotBlocked;
     }
     const bool blocked = outputQueue->checkBlocked(future);
@@ -520,10 +521,34 @@ BlockingReason UcxCpuRowPartitionedOutput::Destination::flush(
     auto arena = communicator->cpuGetArena(0);
     VELOX_CHECK_NOT_NULL(arena);
     VELOX_CHECK_NOT_NULL(arena->pool());
-    auto page = arena->pool()->reserve(current_->maxSerializedSize());
-    if (!page) {
-      ++arena->errors;
-      VELOX_FAIL("CPU direct GET page pool exhausted; benchmark invalid");
+    auto page = std::move(pendingPage_);
+    if (page) {
+      if (!page->capacity()) {
+        ++arena->errors;
+        const auto s = arena->pool()->stats();
+        VELOX_FAIL(
+            "CPU direct GET admission timed out or stopped: used={} peak={} largest={} waiting={}",
+            s.used,
+            s.peak,
+            s.largest,
+            s.waiting);
+      }
+    } else {
+      const auto bound = current_->maxSerializedSize();
+      page = arena->pool()->reserve(bound);
+      if (!page) {
+        if (!future) {
+          // Opportunistic drain while another destination already owns
+          // the driver's future. Leave the stream untouched until resume.
+          return BlockingReason::kNotBlocked;
+        }
+        auto promise = std::make_shared<ContinuePromise>(
+            "UcxCpuRowPartitionedOutput::directPage");
+        *future = promise->getSemiFuture();
+        pendingPage_ =
+            arena->pool()->defer(bound, [promise] { promise->setValue(); });
+        return BlockingReason::kWaitForConsumer;
+      }
     }
     CpuDirectOutputStream stream(*page, listener.get());
     current_->flush(&stream);
@@ -763,7 +788,9 @@ void UcxCpuRowPartitionedOutput::addInput(RowVectorPtr input) {
 
 void UcxCpuRowPartitionedOutput::noMoreInput() {
   Operator::noMoreInput();
-  finishOutput();
+  if (!input_) {
+    finishOutput();
+  }
 }
 
 void UcxCpuRowPartitionedOutput::finishOutput() {
@@ -775,7 +802,13 @@ void UcxCpuRowPartitionedOutput::finishOutput() {
     if (destination->isFinished()) {
       continue;
     }
-    destination->flush(bufferReleaseFn_, /*future=*/nullptr);
+    // Preserve the original final-drain queue policy. A registered page
+    // is still mandatory, even for a destination's very last rows.
+    blockingReason_ =
+        destination->flush(bufferReleaseFn_, &future_, /*checkQueue=*/false);
+    if (blockingReason_ != BlockingReason::kNotBlocked) {
+      return;
+    }
     destination->setFinished();
   }
   sharedOutputQueue()->noMoreData();
@@ -795,6 +828,21 @@ RowVectorPtr UcxCpuRowPartitionedOutput::getOutput() {
   }
 
   blockingReason_ = BlockingReason::kNotBlocked;
+  if (!input_) {
+    if (noMoreInput_) {
+      finishOutput();
+    }
+    return nullptr;
+  }
+  if (pendingDestination_) {
+    blockingReason_ = pendingDestination_->flush(bufferReleaseFn_, &future_);
+    if (!pendingDestination_->waitingForPage()) {
+      pendingDestination_ = nullptr;
+    }
+    if (blockingReason_ != BlockingReason::kNotBlocked) {
+      return nullptr;
+    }
+  }
   Destination* blockedDestination = nullptr;
 
   const uint64_t maxPageSize = std::max<uint64_t>(
@@ -826,6 +874,10 @@ RowVectorPtr UcxCpuRowPartitionedOutput::getOutput() {
   } while (workLeft);
 
   if (blockedDestination) {
+    if (blockedDestination->waitingForPage()) {
+      pendingDestination_ = blockedDestination;
+      return nullptr;
+    }
     // Even though one destination is blocked, drain the other
     // destinations' partial buffers so they're not left stranded for
     // the duration of the block. Skip ones too small to be worth
@@ -840,11 +892,10 @@ RowVectorPtr UcxCpuRowPartitionedOutput::getOutput() {
     return nullptr;
   }
 
+  input_ = nullptr;
   if (noMoreInput_) {
     finishOutput();
   }
-
-  input_ = nullptr;
   return nullptr;
 }
 
@@ -863,6 +914,7 @@ bool UcxCpuRowPartitionedOutput::isFinished() {
 }
 
 void UcxCpuRowPartitionedOutput::close() {
+  pendingDestination_ = nullptr;
   Operator::close();
   destinations_.clear();
 }

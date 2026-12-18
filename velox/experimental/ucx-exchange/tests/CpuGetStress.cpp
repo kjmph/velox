@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <iostream>
 #include <thread>
 
@@ -146,6 +147,129 @@ void directBoundaries() {
   words.back() = -1;
   mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 34}); });
 }
+void admissionBoundaries() {
+  using Pool = CpuDirectPool;
+  constexpr auto unit = Pool::kUnit;
+  auto pool = std::make_shared<Pool>(4 * unit);
+  auto left = pool->reserve(unit);
+  auto hole = pool->reserve(unit);
+  auto right = pool->reserve(unit);
+  hole.reset();
+  check(pool->stats().largest == unit);
+  check(!pool->reserve(2 * unit));
+  int wakes = 0;
+  auto first = pool->defer(unit + 1, [&] {
+    // Re-entrancy: never call drivers while holding the allocator mutex.
+    check(pool->stats().used == 4 * unit);
+    ++wakes;
+  });
+  check(!pool->reserve(1)); // no barging ahead of fragmented request
+  auto next = pool->defer(1, [&] { ++wakes; });
+  pool->dispatch(Pool::Clock::now());
+  check(!wakes && pool->stats().fragmented == 1);
+  auto releasePin = left;
+  left.reset();
+  pool->dispatch(Pool::Clock::now());
+  check(!wakes);
+  releasePin.reset();
+  pool->dispatch(Pool::Clock::now());
+  check(wakes == 2 && first->capacity() == 2 * unit);
+  check(first->offset(*pool) == 0 && next->offset(*pool) == 3 * unit);
+  // All four units are leased; a final flush must wait, not drop rows.
+  check(!pool->reserve(1));
+  next.reset(); // release between failed reservation and waiter creation
+  auto final = pool->defer(1, [&] { ++wakes; });
+  pool->dispatch(Pool::Clock::now());
+  check(final->capacity() == unit && wakes == 3);
+  auto cancelled = pool->defer(unit, [&] { ++wakes; });
+  cancelled.reset();
+  auto timeout = pool->defer(1, [&] { ++wakes; });
+  pool->dispatch(Pool::Clock::now() + Pool::kDeadline, true);
+  check(wakes == 5 && !timeout->capacity());
+  auto closing = pool->defer(1, [&] { ++wakes; });
+  pool->stop();
+  pool->stop();
+  pool->dispatch(Pool::Clock::now(), true);
+  check(!closing->capacity() && wakes == 6);
+  check(!pool->reserve(1));
+  first.reset();
+  right.reset();
+  final.reset();
+  auto s = pool->stats();
+  check(
+      s.waits == 6 && s.grants == 3 && s.timeouts == 1 && s.cancelled == 2 &&
+      !s.waiting && !s.used && s.peak == 4 * unit && s.largest == pool->size());
+}
+
+void admissionStress(size_t rounds) {
+  using Pool = CpuDirectPool;
+  constexpr size_t units = 8;
+  constexpr auto unit = Pool::kUnit;
+  auto pool = std::make_shared<Pool>(units * unit);
+  auto full = pool->reserve(pool->size());
+  std::array<std::atomic<bool>, units> occupied{};
+  for (auto& busy : occupied) {
+    busy.store(false);
+  }
+  std::atomic<size_t> finished{0}, calls{0};
+  std::vector<std::thread> producers;
+  for (size_t p = 0; p < 8; ++p) {
+    producers.emplace_back([&, p] {
+      for (size_t i = 0; i < rounds; ++i) {
+        const auto bytes = (i * 7717 + p * 173) % (4 * unit) + 1;
+        auto page = pool->reserve(bytes);
+        if (!page) {
+          // The dispatcher may grant and signal before defer returns.
+          std::mutex mutex;
+          std::condition_variable cv;
+          bool ready = false;
+          page = pool->defer(bytes, [&] {
+            std::lock_guard<std::mutex> guard(mutex);
+            check(!ready);
+            ++calls;
+            ready = true;
+            cv.notify_one();
+          });
+          std::unique_lock<std::mutex> guard(mutex);
+          check(cv.wait_for(guard, Pool::kDeadline, [&] { return ready; }));
+        }
+        check(page->capacity() >= bytes);
+        const auto from = page->offset(*pool) / unit;
+        const auto to = from + page->capacity() / unit;
+        for (size_t j = from; j < to; ++j) {
+          check(!occupied.at(j).exchange(true));
+        }
+        page->data()[0] = static_cast<uint8_t>(p);
+        if (i % 17 == 0) {
+          std::this_thread::yield();
+        }
+        check(page->data()[0] == p);
+        for (size_t j = from; j < to; ++j) {
+          check(occupied.at(j).exchange(false));
+        }
+      }
+      ++finished;
+    });
+  }
+  while (pool->stats().waiting != producers.size()) {
+    std::this_thread::yield();
+  }
+  full.reset();
+  while (finished.load() != producers.size()) {
+    pool->dispatch(Pool::Clock::now());
+    std::this_thread::yield();
+  }
+  for (auto& p : producers) {
+    p.join();
+  }
+  auto s = pool->stats();
+  check(
+      s.waits >= producers.size() && calls == s.waits && s.grants == s.waits &&
+      !s.cancelled && !s.timeouts && !s.waiting && !s.used &&
+      s.largest == pool->size());
+  std::cout << "PASS: " << s.grants << " async grants; " << s.fragmented
+            << " fragmented waits\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -153,6 +277,8 @@ int main(int argc, char** argv) {
   directBoundaries();
   const size_t rounds = argc == 2 ? std::stoull(argv[1]) : 100000;
   check(rounds > 0 && rounds < CpuGetTicket::kMaxSequence);
+  admissionBoundaries();
+  admissionStress(std::min<size_t>(rounds, 50000));
   CpuGetSlots slots;
   std::array<std::atomic<bool>, CpuGetTicket::kCount> held{};
   std::array<std::shared_ptr<CpuDirectPool::Page>, CpuGetTicket::kCount> pins{};

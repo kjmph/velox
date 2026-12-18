@@ -16,6 +16,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <list>
 #include <memory>
 #include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
 
@@ -28,6 +32,14 @@ namespace facebook::velox::ucx_exchange {
 class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
  public:
   static constexpr size_t kUnit = 16384;
+  using Clock = std::chrono::steady_clock;
+  static constexpr auto kDeadline = std::chrono::seconds(15);
+  struct Stats {
+    size_t used{0}, peak{0}, largest{0}, waiting{0};
+    uint64_t waits{0}, grants{0}, cancelled{0}, timeouts{0};
+    uint64_t fragmented{0}, waitUs{0}, longestUs{0};
+  };
+
   explicit CpuDirectPool(size_t bytes = CpuGetTicket::kDirectBytes)
       : bytes_(checked(bytes)),
         free_(2 * bytes_ / kUnit),
@@ -77,15 +89,117 @@ class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
   };
 
   std::shared_ptr<Page> reserve(size_t bytes) {
-    if (!bytes || bytes > CpuGetTicket::kCapacity) {
-      throw std::length_error("Invalid CPU direct page reservation");
-    }
+    const auto need = unitsFor(bytes);
     auto page = std::shared_ptr<Page>(new Page(shared_from_this()));
-    const size_t need = (bytes + kUnit - 1) / kUnit;
     std::lock_guard<std::mutex> guard(mutex_);
-    if (free_[1] < need) {
+    if (stopped_ || !queue_.empty() || free_[1] < need) {
       return nullptr;
     }
+    grant(*page, need);
+    return page;
+  }
+
+  // Slow path only. Keep this page alive in the operator but do NOT access
+  // it until wake signals the driver future. Dropping it cancels the request.
+  // Queue even if a release raced the failed try: the dispatcher rechecks
+  // available space and wakes outside queue, driver and pool locks.
+  std::shared_ptr<Page> defer(size_t bytes, std::function<void()> wake) {
+    const auto need = unitsFor(bytes);
+    auto page = std::shared_ptr<Page>(new Page(shared_from_this()));
+    std::list<Wait> pending;
+    pending.push_back({need, Clock::now(), page, std::move(wake)});
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (stopped_) {
+      throw std::runtime_error("Direct GET pool stopped");
+    }
+    if (free_[1] < need && bytes_ - stats_.used >= need * kUnit) {
+      ++stats_.fragmented;
+    }
+    ++stats_.waits;
+    queue_.splice(queue_.end(), pending);
+    ready_.store(true, std::memory_order_release);
+    return page;
+  }
+
+  Stats stats() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto result = stats_;
+    result.largest = free_[1] * kUnit;
+    result.waiting = queue_.size();
+    return result;
+  }
+
+  // Single dispatcher. No promise completions inside page destruction:
+  // the last reference may be dropped under a task or UCXX lock. On the
+  // normal path this costs a read of a separate, almost always cold flag.
+  void dispatch(Clock::time_point now, bool heartbeat = false) {
+    if (!heartbeat && !ready_.load(std::memory_order_acquire)) {
+      return;
+    }
+    std::list<Wait> done;
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      while (!queue_.empty() && done.size() < 32) {
+        auto& w = queue_.front();
+        const auto waited = std::max(now, w.since) - w.since;
+        const bool timeout = waited >= kDeadline;
+        if (!timeout && free_[1] < w.need && !w.page.expired()) {
+          break;
+        }
+        done.splice(done.end(), queue_, queue_.begin());
+        w.keep = w.page.lock();
+        if (!w.keep) {
+          ++stats_.cancelled;
+        } else if (timeout) {
+          ++stats_.timeouts;
+        } else {
+          grant(*w.keep, w.need);
+          ++stats_.grants;
+          const uint64_t us =
+              std::chrono::duration_cast<std::chrono::microseconds>(waited)
+                  .count();
+          stats_.waitUs += us;
+          stats_.longestUs = std::max(stats_.longestUs, us);
+        }
+      }
+      ready_.store(
+          !queue_.empty() && done.size() == 32, std::memory_order_release);
+    }
+    for (auto& w : done) {
+      w.wake();
+    }
+  }
+
+  void stop() {
+    std::list<Wait> pending;
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      stopped_ = true;
+      stats_.cancelled += queue_.size();
+      pending.swap(queue_);
+    }
+    for (auto& w : pending) {
+      w.wake();
+    }
+  }
+
+ private:
+  struct Wait {
+    size_t need;
+    Clock::time_point since;
+    std::weak_ptr<Page> page;
+    std::function<void()> wake;
+    std::shared_ptr<Page> keep{};
+  };
+
+  size_t unitsFor(size_t bytes) const {
+    if (!bytes || bytes > CpuGetTicket::kCapacity || bytes > bytes_) {
+      throw std::length_error("Invalid CPU direct page reservation");
+    }
+    return (bytes + kUnit - 1) / kUnit;
+  }
+
+  void grant(Page& page, size_t need) {
     size_t units = bytes_ / kUnit;
     size_t i = 1;
     while (units / 2 >= need) {
@@ -95,18 +209,18 @@ class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
       }
       units /= 2;
     }
-    page->index_ = i;
-    page->units_ = units;
-    page->offset_ = i * units * kUnit - bytes_;
+    page.index_ = i;
+    page.units_ = units;
+    page.offset_ = i * units * kUnit - bytes_;
+    stats_.used += units * kUnit;
+    stats_.peak = std::max(stats_.peak, stats_.used);
     free_[i] = 0;
     while (i > 1) {
       i /= 2;
       free_[i] = std::max(free_[2 * i], free_[2 * i + 1]);
     }
-    return page;
   }
 
- private:
   static size_t checked(size_t n) {
     if (n < kUnit || n > CpuGetTicket::kDirectBytes || (n & (n - 1))) {
       throw std::invalid_argument("Invalid CPU direct pool size");
@@ -118,6 +232,7 @@ class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
       return;
     }
     std::lock_guard<std::mutex> guard(mutex_);
+    stats_.used -= units * kUnit;
     free_[i] = units;
     while (i > 1) {
       i /= 2;
@@ -127,12 +242,19 @@ class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
           left == units && right == units ? units * 2 : std::max(left, right);
       units *= 2;
     }
+    if (!queue_.empty() && free_[1] >= queue_.front().need) {
+      ready_.store(true, std::memory_order_release);
+    }
   }
 
   const size_t bytes_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::vector<uint32_t> free_;
   std::unique_ptr<uint8_t[], decltype(&std::free)> data_;
+  Stats stats_;
+  std::list<Wait> queue_;
+  bool stopped_{false};
+  alignas(128) std::atomic<bool> ready_{false};
 };
 
 // The serializer writes and later backpatches the page header. Never permit

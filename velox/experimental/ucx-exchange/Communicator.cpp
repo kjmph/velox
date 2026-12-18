@@ -411,6 +411,11 @@ void Communicator::runImpl() {
   const auto direct = mapped && cpuGetMode() == CpuGetMode::Direct
       ? std::make_shared<CpuDirectPool>()
       : nullptr;
+  auto stopAdmissions = folly::makeGuard([&] {
+    if (direct) {
+      direct->stop();
+    }
+  });
   for (size_t i = 0; i < progressLayout_.size(); ++i) {
     auto& lane = lanes_[i];
     lane.owner = this;
@@ -630,6 +635,9 @@ void Communicator::runImpl() {
     try {
       // Periodic heartbeat for diagnostic logging.
       auto now = std::chrono::steady_clock::now();
+      if (direct) {
+        direct->dispatch(now, now - remoteTick >= std::chrono::seconds(1));
+      }
       if (mapped && now - remoteTick >= std::chrono::seconds(1)) {
         remoteTick = now;
         uint64_t pub = 0, rel = 0, rx = 0, bytes = 0, errors = 0, live = 0;
@@ -646,6 +654,15 @@ void Communicator::runImpl() {
           stagedBytes += arena.stagedBytes.load();
           reads += arena.reads.load();
           streams += arena.streams.load();
+        }
+        if (direct) {
+          const auto s = direct->stats();
+          LOG(INFO) << "VERA_DIRECT_POOL_V1 " << ::getpid() << " "
+                    << remoteSeq + 1 << " " << s.used << " " << s.peak << " "
+                    << s.largest << " " << s.waiting << " " << s.waits << " "
+                    << s.grants << " " << s.cancelled << " " << s.timeouts
+                    << " " << s.fragmented << " " << s.waitUs << " "
+                    << s.longestUs;
         }
         LOG(INFO) << "VERA_RMA_COUNTS_V2 " << ::getpid() << " " << ++remoteSeq
                   << " " << pub << " " << rel << " " << rx << " " << bytes
@@ -776,6 +793,10 @@ void Communicator::runImpl() {
     }
   }
   VLOG(3) << "Communicator stopping.";
+  if (direct) {
+    direct->stop();
+    stopAdmissions.dismiss();
+  }
 
   if (emitter) {
     // Callback intake, delayed submission and UCXX progress are still live.

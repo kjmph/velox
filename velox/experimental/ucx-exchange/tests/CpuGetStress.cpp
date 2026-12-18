@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/ucx-exchange/CpuDirectPool.h"
+#include "velox/experimental/ucx-exchange/CpuRowFetch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -101,6 +102,23 @@ void mustThrow(F fn) {
   check(false);
 }
 
+void layoutBoundaries() {
+  check(parseCpuDirectLayout(nullptr).bytes == 4 * CpuGetTicket::kArena);
+  uint8_t wire = 0xa3;
+  for (const auto gib : {8ULL, 16ULL, 32ULL, 64ULL}) {
+    const auto value = " \t" + std::to_string(gib) + "\r\n";
+    const auto layout = parseCpuDirectLayout(value.c_str());
+    check(layout.bytes == (gib << 30) && layout.wireMode == wire++);
+  }
+  for (const auto* bad : {"", " ", "-8", "0", "08", "4", "17", "32G", "128"}) {
+    mustThrow([&] { parseCpuDirectLayout(bad); });
+  }
+  if (cpuGetMode() == CpuGetMode::Direct) {
+    check(cpuRowFetchWireMode(true) == cpuDirectLayout().wireMode);
+    check(cpuRowFetchWireMode(false) == 5);
+  }
+}
+
 void directBoundaries() {
   constexpr size_t unit = CpuDirectPool::kUnit;
   auto pool = std::make_shared<CpuDirectPool>(4 * unit);
@@ -142,7 +160,11 @@ void directBoundaries() {
   mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 35}); });
   mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 33}); });
   mustThrow([&] { CpuGetReady::decode(words, 0, 42, {0, 42}); });
-  words.back() = CpuGetTicket::kDirectBytes - 33;
+  words.back() = cpuDirectLayout().bytes - 34;
+  check(
+      CpuGetReady::decode(words, 0, 42, {8, 34}).offsets.back() ==
+      words.back());
+  ++words.back();
   mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 34}); });
   words.back() = -1;
   mustThrow([&] { CpuGetReady::decode(words, 0, 42, {8, 34}); });
@@ -274,6 +296,7 @@ void admissionStress(size_t rounds) {
 
 int main(int argc, char** argv) {
   boundaries();
+  layoutBoundaries();
   directBoundaries();
   const size_t rounds = argc == 2 ? std::stoull(argv[1]) : 100000;
   check(rounds > 0 && rounds < CpuGetTicket::kMaxSequence);

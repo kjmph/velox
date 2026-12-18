@@ -87,7 +87,6 @@ struct CpuGetTicket {
   static constexpr uint32_t kCount = 32;
   static constexpr uint32_t kMaxSequence = 0x00ffffff;
   static constexpr uint64_t kArena = kCount * kCapacity;
-  static constexpr uint64_t kDirectBytes = 4 * kArena;
   static constexpr size_t kMaxRanges = 256;
 
   uint64_t offset() const {
@@ -107,6 +106,43 @@ struct CpuGetTicket {
   }
 };
 static_assert(sizeof(CpuGetTicket) == 32);
+
+// Direct pages share one pool across all four contexts. Keep the staged
+// slot layout fixed. Both peers must echo the same FETCH mode before a
+// READY can be used, so the range checks below know the remote extent.
+struct CpuDirectLayout {
+  uint64_t bytes;
+  uint8_t wireMode;
+};
+
+inline CpuDirectLayout parseCpuDirectLayout(const char* raw) {
+  constexpr std::string_view ws = " \t\r\n\v\f";
+  std::string_view s(raw ? raw : "8");
+  const auto i = s.find_first_not_of(ws);
+  if (i != s.npos) {
+    s = s.substr(i, s.find_last_not_of(ws) - i + 1);
+  }
+  if (s == "8") {
+    return {8ULL << 30, 0xa3}; // Original direct handshake.
+  }
+  if (s == "16") {
+    return {16ULL << 30, 0xa4};
+  }
+  if (s == "32") {
+    return {32ULL << 30, 0xa5};
+  }
+  if (s == "64") {
+    return {64ULL << 30, 0xa6};
+  }
+  throw std::invalid_argument(
+      "VELOX_UCX_CPU_DIRECT_POOL_GIB must be 8, 16, 32 or 64");
+}
+
+inline const CpuDirectLayout& cpuDirectLayout() {
+  static const auto layout =
+      parseCpuDirectLayout(std::getenv("VELOX_UCX_CPU_DIRECT_POOL_GIB"));
+  return layout;
+}
 
 // A fixed pool per progress lane, not per peer or SQL task. Reserve before
 // writing and retire only after validated RELEASE (or local tagged completion).
@@ -164,7 +200,7 @@ struct CpuGetReady {
   CpuGetTicket ticket;
   uint64_t base{0};
   std::string key;
-  // Only wire mode 0xa3. The matching lengths are the metadata frame sizes.
+  // Direct modes only. The matching lengths are the metadata frame sizes.
   std::vector<int64_t> offsets{};
 
   static constexpr size_t kMaxKey = 8192;
@@ -214,7 +250,7 @@ struct CpuGetReady {
     for (size_t i = 0; i < lengths.size(); ++i) {
       if (lengths[i] <= 0 || lengths[i] > left || start[i] < 0 ||
           static_cast<uint64_t>(start[i]) >
-              CpuGetTicket::kDirectBytes - lengths[i]) {
+              cpuDirectLayout().bytes - lengths[i]) {
         throw std::invalid_argument("Invalid direct CPU range");
       }
       left -= lengths[i];

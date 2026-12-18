@@ -657,12 +657,12 @@ void Communicator::runImpl() {
         }
         if (direct) {
           const auto s = direct->stats();
-          LOG(INFO) << "VERA_DIRECT_POOL_V1 " << ::getpid() << " "
-                    << remoteSeq + 1 << " " << s.used << " " << s.peak << " "
-                    << s.largest << " " << s.waiting << " " << s.waits << " "
-                    << s.grants << " " << s.cancelled << " " << s.timeouts
-                    << " " << s.fragmented << " " << s.waitUs << " "
-                    << s.longestUs;
+          LOG(INFO) << "VERA_DIRECT_POOL_V2 " << ::getpid() << " "
+                    << remoteSeq + 1 << " " << direct->size() << " " << s.used
+                    << " " << s.peak << " " << s.largest << " " << s.waiting
+                    << " " << s.waits << " " << s.grants << " " << s.cancelled
+                    << " " << s.timeouts << " " << s.fragmented << " "
+                    << s.waitUs << " " << s.longestUs;
         }
         LOG(INFO) << "VERA_RMA_COUNTS_V2 " << ::getpid() << " " << ++remoteSeq
                   << " " << pub << " " << rel << " " << rx << " " << bytes

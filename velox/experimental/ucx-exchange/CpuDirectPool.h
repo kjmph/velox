@@ -40,7 +40,7 @@ class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
     uint64_t fragmented{0}, waitUs{0}, longestUs{0};
   };
 
-  explicit CpuDirectPool(size_t bytes = CpuGetTicket::kDirectBytes)
+  explicit CpuDirectPool(size_t bytes = cpuDirectLayout().bytes)
       : bytes_(checked(bytes)),
         free_(2 * bytes_ / kUnit),
         data_(static_cast<uint8_t*>(std::calloc(1, bytes_)), &std::free) {
@@ -222,7 +222,7 @@ class CpuDirectPool : public std::enable_shared_from_this<CpuDirectPool> {
   }
 
   static size_t checked(size_t n) {
-    if (n < kUnit || n > CpuGetTicket::kDirectBytes || (n & (n - 1))) {
+    if (n < kUnit || n > cpuDirectLayout().bytes || (n & (n - 1))) {
       throw std::invalid_argument("Invalid CPU direct pool size");
     }
     return n;

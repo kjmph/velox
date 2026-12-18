@@ -99,6 +99,9 @@ inline uint8_t cpuRowFetchWireMode(bool remote = false) {
     if (cpuRowFetchMode() != CpuRowFetchMode::Pull || cpuRowFetchDepth() != 4) {
       throw std::invalid_argument("CPU mapped mode requires pull/4");
     }
+    if (cpuGetMode() == CpuGetMode::Direct) {
+      return cpuDirectLayout().wireMode;
+    }
     return 0xa0 | static_cast<uint8_t>(cpuGetMode());
   }
   return static_cast<uint8_t>(cpuRowFetchMode()) + cpuRowFetchDepth() - 1;

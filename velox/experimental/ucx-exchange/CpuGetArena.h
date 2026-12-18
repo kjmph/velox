@@ -72,7 +72,7 @@ class CpuGetArena {
       if (!m.storage) {
         throw std::bad_alloc();
       }
-    } else if (m.direct->size() != CpuGetTicket::kDirectBytes) {
+    } else if (m.direct->size() != cpuDirectLayout().bytes) {
       throw std::invalid_argument("Unexpected CPU direct arena capacity");
     }
     ucp_mem_map_params_t params{};
@@ -158,9 +158,13 @@ class CpuGetArena {
 class CpuGetRemote {
  public:
   CpuGetRemote(std::shared_ptr<ucxx::Endpoint> ep, const CpuGetReady& first)
-      : endpoint_(std::move(ep)), base_(first.base) {
-    if (!base_ || base_ > UINT64_MAX - CpuGetTicket::kDirectBytes ||
-        first.key.empty() || first.ticket.sequence) {
+      : endpoint_(std::move(ep)),
+        base_(first.base),
+        extent_(
+            first.offsets.empty() ? CpuGetTicket::kArena
+                                  : cpuDirectLayout().bytes) {
+    if (!base_ || base_ > UINT64_MAX - extent_ || first.key.empty() ||
+        first.ticket.sequence) {
       throw std::invalid_argument("Expected first CPU READY with base/key");
     }
     cpuCheckRma(
@@ -207,15 +211,16 @@ class CpuGetRemote {
     }
   }
   auto read(uint8_t* buffer, const CpuGetTicket& ticket) const {
-    if (!ticket.valid(ticket.sequence, ticket.bytes)) {
+    if (extent_ != CpuGetTicket::kArena ||
+        !ticket.valid(ticket.sequence, ticket.bytes)) {
       throw std::invalid_argument("Invalid CPU GET range");
     }
     return endpoint_->memGetBuilder(
         buffer, ticket.bytes, base_ + ticket.offset(), key_);
   }
   auto readDirect(uint8_t* buffer, uint64_t offset, uint64_t bytes) const {
-    if (!bytes || bytes > CpuGetTicket::kCapacity ||
-        offset > CpuGetTicket::kDirectBytes - bytes) {
+    if (extent_ == CpuGetTicket::kArena || !bytes ||
+        bytes > CpuGetTicket::kCapacity || offset > extent_ - bytes) {
       throw std::invalid_argument("Invalid CPU direct GET range");
     }
     return endpoint_->memGetBuilder(buffer, bytes, base_ + offset, key_);
@@ -224,6 +229,7 @@ class CpuGetRemote {
  private:
   std::shared_ptr<ucxx::Endpoint> endpoint_;
   uint64_t base_;
+  const uint64_t extent_;
   ucp_rkey_h key_{nullptr};
 };
 

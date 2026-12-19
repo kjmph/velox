@@ -16,6 +16,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -35,11 +36,26 @@ enum class CpuGetMode : uint8_t {
   Off = 0,
   RegisteredTag = 1,
   Get = 2,
-  Direct = 3
+  Direct = 3,
+  ReceiveGet = 4,
+  Put = 5
 };
 
+inline bool cpuReceiveArena(CpuGetMode mode) {
+  return mode == CpuGetMode::ReceiveGet || mode == CpuGetMode::Put;
+}
+
+inline bool cpuDirectPages(CpuGetMode mode) {
+  return mode == CpuGetMode::Direct || cpuReceiveArena(mode);
+}
+
 inline bool cpuReadsRemote(CpuGetMode mode) {
-  return mode == CpuGetMode::Get || mode == CpuGetMode::Direct;
+  return mode == CpuGetMode::Get || mode == CpuGetMode::Direct ||
+      mode == CpuGetMode::ReceiveGet;
+}
+
+inline bool cpuPublishesReady(CpuGetMode mode) {
+  return cpuReadsRemote(mode) || mode == CpuGetMode::Put;
 }
 
 inline CpuGetMode cpuGetMode() {
@@ -66,8 +82,14 @@ inline CpuGetMode cpuGetMode() {
     if (text == "direct") {
       return CpuGetMode::Direct;
     }
+    if (text == "rxget") {
+      return CpuGetMode::ReceiveGet;
+    }
+    if (text == "put") {
+      return CpuGetMode::Put;
+    }
     throw std::invalid_argument(
-        "Expected CPU remote mode tag, mapped, get or direct");
+        "Expected CPU remote mode tag, mapped, get, direct, rxget or put");
   }();
   return mode;
 }
@@ -272,4 +294,65 @@ struct CpuGetReady {
   }
 };
 
+// A PUT offer carries no producer address/key.
+struct CpuPutOffer {
+  static std::vector<int64_t> encode(const CpuGetTicket& t) {
+    return {
+        static_cast<int64_t>(t.seal),
+        t.sequence,
+        t.slot,
+        static_cast<int64_t>(t.generation),
+        static_cast<int64_t>(t.bytes)};
+  }
+  static CpuGetTicket
+  decode(const std::vector<int64_t>& w, uint32_t seq, uint64_t bytes) {
+    if (w.size() != 5 || w[0] != static_cast<int64_t>(CpuGetTicket::kSeal) ||
+        w[1] != seq || w[2] < 0 || w[2] >= CpuGetTicket::kCount || w[3] <= 0 ||
+        bytes > CpuGetTicket::kCapacity ||
+        w[4] != static_cast<int64_t>(bytes)) {
+      throw std::invalid_argument("Malformed CPU PUT offer");
+    }
+    CpuGetTicket t{
+        seq,
+        static_cast<uint32_t>(w[2]),
+        static_cast<uint64_t>(w[3]),
+        bytes,
+        CpuGetTicket::kSeal};
+    if (!t.valid(seq, bytes)) {
+      throw std::invalid_argument("Invalid CPU PUT sequence or length");
+    }
+    return t;
+  }
+};
+struct CpuPutDone {
+  CpuGetTicket source;
+  CpuGetTicket target;
+  bool matches(const CpuPutDone& expected) const {
+    return expected.source.matches(source) && expected.target.matches(target);
+  }
+};
+static_assert(sizeof(CpuPutDone) == 64);
+
+// Reject truncated grants: require a nonzero trailer in the zeroed receive.
+struct CpuPutGrant {
+  static constexpr uint64_t kReceiveBytes = 8ULL << 30;
+  CpuPutDone done;
+  uint64_t base{0}, offset{0}, keyBytes{0};
+  std::array<uint8_t, CpuGetReady::kMaxKey + 1> key{};
+  size_t wireSize() const {
+    if (!keyBytes || keyBytes > CpuGetReady::kMaxKey || key[keyBytes] != 0xad) {
+      throw std::invalid_argument("Invalid CPU PUT key length or trailer");
+    }
+    return offsetof(CpuPutGrant, key) + keyBytes + 1;
+  }
+  void validate(const CpuGetTicket& expected) const {
+    wireSize();
+    if (!expected.matches(done.source) ||
+        !done.target.valid(expected.sequence, expected.bytes) || !base ||
+        base > UINT64_MAX - kReceiveBytes ||
+        offset > kReceiveBytes - expected.bytes) {
+      throw std::invalid_argument("Invalid or stale CPU PUT grant");
+    }
+  }
+};
 } // namespace facebook::velox::ucx_exchange

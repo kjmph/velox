@@ -35,6 +35,8 @@
 
 namespace facebook::velox::ucx_exchange {
 
+class CpuGetRemote;
+
 class UcxCpuRowExchangeServer
     : public CommElement,
       public UcxCpuRowExchangeServerLifecycle,
@@ -136,6 +138,10 @@ class UcxCpuRowExchangeServer
 
   /// UCX completion handler for the data send.
   void sendComplete(ucs_status_t status, std::shared_ptr<void> arg);
+  void putGranted(ucs_status_t status, std::shared_ptr<void> arg);
+  void putLocal(ucs_status_t status, std::shared_ptr<void> arg);
+  void putFlushed(ucs_status_t status, std::shared_ptr<void> arg);
+  std::shared_ptr<CpuGetRemote> putKey_;
 
   /// UCX completion handler for the final metadata send.
   void finalMetadataComplete(ucs_status_t status);

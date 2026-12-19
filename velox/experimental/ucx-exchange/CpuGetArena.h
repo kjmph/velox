@@ -61,12 +61,17 @@ class CpuGetArena {
  public:
   explicit CpuGetArena(
       const std::shared_ptr<ucxx::Context>& context,
-      std::shared_ptr<CpuDirectPool> pool = nullptr)
+      std::shared_ptr<CpuDirectPool> pool = nullptr,
+      bool writableTarget = false)
       : mapping_(std::make_unique<Mapping>()) {
     auto& m = *mapping_;
     m.context = context;
     m.direct = std::move(pool);
-    if (!m.direct) {
+    if (writableTarget) {
+      if (!m.direct || m.direct->size() != CpuPutGrant::kReceiveBytes) {
+        throw std::invalid_argument("Invalid CPU receive pool");
+      }
+    } else if (!m.direct) {
       m.storage.reset(
           static_cast<uint8_t*>(std::calloc(1, CpuGetTicket::kArena)));
       if (!m.storage) {
@@ -83,7 +88,8 @@ class CpuGetArena {
     params.length = m.direct ? m.direct->size() : CpuGetTicket::kArena;
     params.memory_type = UCS_MEMORY_TYPE_HOST;
     params.prot = UCP_MEM_MAP_PROT_LOCAL_READ | UCP_MEM_MAP_PROT_LOCAL_WRITE |
-        UCP_MEM_MAP_PROT_REMOTE_READ;
+        (writableTarget ? UCP_MEM_MAP_PROT_REMOTE_WRITE
+                        : UCP_MEM_MAP_PROT_REMOTE_READ);
     ucp_mem_h handle = nullptr;
     cpuCheckRma(ucp_mem_map(context->getHandle(), &params, &handle));
     m.handle = handle;
@@ -144,6 +150,32 @@ class CpuGetArena {
   }
 
   CpuGetSlots slots;
+  std::shared_ptr<CpuGetArena> receive;
+  CpuPutGrant grant(
+      const CpuGetTicket& source,
+      const std::shared_ptr<CpuDirectPool::Page>& page) {
+    if (!receive || !page || source.bytes > page->capacity() ||
+        !source.valid(source.sequence, source.bytes)) {
+      throw std::invalid_argument("Invalid CPU receive lease");
+    }
+    auto& m = *receive->mapping_;
+    CpuPutGrant g;
+    g.base = reinterpret_cast<uint64_t>(m.base());
+    g.offset = page->offset(*m.direct);
+    g.keyBytes = m.key.size();
+    std::memcpy(g.key.data(), m.key.data(), g.keyBytes);
+    g.key[g.keyBytes] = 0xad;
+    auto dst = receive->slots.reserve(source.sequence, source.bytes);
+    if (!dst) {
+      ++errors;
+      throw std::runtime_error("CPU PUT receive slots exhausted");
+    }
+    receive->pin(*dst, page);
+    g.done = {source, *dst};
+    g.validate(source);
+    return g;
+  }
+  std::atomic<uint64_t> writes{0}, flushes{0}, grants{0}, done{0};
   // Updated by serialized exchange dispatch, not the progress callbacks.
   std::atomic<uint64_t> published{0}, retired{0}, received{0}, bytes{0},
       errors{0};
@@ -171,6 +203,41 @@ class CpuGetRemote {
         ucp_ep_rkey_unpack(endpoint_->getHandle(), first.key.data(), &key_));
   }
   CpuGetRemote(const CpuGetRemote&) = delete;
+  CpuGetRemote(
+      std::shared_ptr<ucxx::Endpoint> ep,
+      const CpuPutGrant& grant,
+      const CpuGetTicket& expected)
+      : endpoint_(std::move(ep)),
+        base_(grant.base),
+        extent_(CpuPutGrant::kReceiveBytes),
+        put_(true) {
+    grant.validate(expected);
+    packed_.assign(
+        reinterpret_cast<const char*>(grant.key.data()), grant.keyBytes);
+    cpuCheckRma(
+        ucp_ep_rkey_unpack(endpoint_->getHandle(), packed_.data(), &key_));
+  }
+  void checkTarget(const CpuPutGrant& grant, const CpuGetTicket& expected)
+      const {
+    grant.validate(expected);
+    if (!put_ || grant.base != base_ || grant.keyBytes != packed_.size() ||
+        std::memcmp(packed_.data(), grant.key.data(), packed_.size())) {
+      throw std::invalid_argument("CPU PUT target changed within stream");
+    }
+  }
+  auto writeDirect(
+      const void* data,
+      const CpuPutGrant& grant,
+      uint64_t pos,
+      uint64_t length) const {
+    const auto bytes = grant.done.source.bytes;
+    if (!put_ || !data || !length || bytes > CpuGetTicket::kCapacity ||
+        grant.offset > extent_ - bytes || pos > bytes || length > bytes - pos) {
+      throw std::invalid_argument("CPU PUT outside granted range");
+    }
+    return endpoint_->memPutBuilder(
+        data, length, base_ + grant.offset + pos, key_);
+  }
   CpuGetRemote& operator=(const CpuGetRemote&) = delete;
   ~CpuGetRemote() {
     ucp_rkey_destroy(key_);
@@ -219,7 +286,7 @@ class CpuGetRemote {
         buffer, ticket.bytes, base_ + ticket.offset(), key_);
   }
   auto readDirect(uint8_t* buffer, uint64_t offset, uint64_t bytes) const {
-    if (extent_ == CpuGetTicket::kArena || !bytes ||
+    if (put_ || extent_ == CpuGetTicket::kArena || !bytes ||
         bytes > CpuGetTicket::kCapacity || offset > extent_ - bytes) {
       throw std::invalid_argument("Invalid CPU direct GET range");
     }
@@ -231,6 +298,8 @@ class CpuGetRemote {
   uint64_t base_;
   const uint64_t extent_;
   ucp_rkey_h key_{nullptr};
+  const bool put_{false};
+  std::string packed_;
 };
 
 } // namespace facebook::velox::ucx_exchange

@@ -1117,7 +1117,7 @@ void UcxCpuRowExchangeSource::postReceiveWindow() {
     inFlightSequences_.insert(sequenceNumber);
     getMetadata(sequenceNumber);
     if (cpuRowFetchMode() == CpuRowFetchMode::Pull &&
-        !cpuReadsRemote(remoteMode_)) {
+        !cpuPublishesReady(remoteMode_)) {
       sendFetch(sequenceNumber);
     }
   }
@@ -1293,8 +1293,7 @@ void UcxCpuRowExchangeSource::startDataReceive(
     return;
   }
   const size_t numFrames = ptr->metadata.frameSizes.size();
-  if (remoteMode_ == CpuGetMode::Direct &&
-      numFrames > CpuGetTicket::kMaxRanges) {
+  if (cpuDirectPages(remoteMode_) && numFrames > CpuGetTicket::kMaxRanges) {
     queue_->setError("Too many CPU direct GET ranges");
     deliverEndMarker();
     setState(ReceiverState::Done);
@@ -1321,9 +1320,30 @@ void UcxCpuRowExchangeSource::startDataReceive(
   // IOBuf chain on the last completion; no coalesce, no extra
   // memcpy. PrestoSerializer's stream walks the chain natively.
   ptr->frameBufs.reserve(numFrames);
+  std::shared_ptr<CpuDirectPool::Page> page;
+  if (cpuReceiveArena(remoteMode_)) {
+    auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
+    page = arena->receive->pool()->reserve(totalFrameBytes);
+    if (!page) {
+      ++arena->errors;
+      queue_->setError(
+          "CPU registered receive arena exhausted; no grant issued");
+      deliverEndMarker();
+      setState(ReceiverState::Done);
+      return;
+    }
+  }
+  size_t offset = 0;
   for (size_t i = 0; i < numFrames; ++i) {
-    ptr->frameBufs.push_back(communicator_->cpuFramePool().acquire(
-        CpuFramePool::Kind::Receive, ptr->metadata.frameSizes[i]));
+    if (page) {
+      // Aliasing shared_ptr: retain the exact same lease through Velox's last
+      // IOBuf, even after DONE has returned the on-wire slot to the pool.
+      ptr->frameBufs.emplace_back(page, page->data() + offset);
+      offset += ptr->metadata.frameSizes[i];
+    } else {
+      ptr->frameBufs.push_back(communicator_->cpuFramePool().acquire(
+          CpuFramePool::Kind::Receive, ptr->metadata.frameSizes[i]));
+    }
   }
   ptr->completion = std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
 
@@ -1340,9 +1360,84 @@ void UcxCpuRowExchangeSource::startDataReceive(
   if (ptr->metadataNs) {
     ptr->postNs = CpuRowBundleObservation::now();
   }
+  if (remoteMode_ == CpuGetMode::Put) {
+    auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
+    try {
+      ptr->ticket = CpuPutOffer::decode(
+          ptr->metadata.remainingBytes, sequenceNumber, totalFrameBytes);
+      ptr->metadata.remainingBytes.clear();
+      auto grant =
+          std::make_shared<CpuPutGrant>(arena->grant(ptr->ticket, page));
+      ptr->expectedPut = grant->done;
+      auto once = std::make_shared<CpuRowCallbackOnce>();
+      auto receive =
+          endpointRef_->endpoint_
+              ->tagRecvBuilder(
+                  &ptr->actualPut,
+                  sizeof(ptr->actualPut),
+                  ucxx::Tag{dataTag},
+                  ucxx::TagMaskFull)
+              .pythonFuture(false)
+              .callbackFunction(
+                  [weak, once, sequenceNumber](
+                      ucs_status_t rc, std::shared_ptr<void> ctx) {
+                    if (!once->tryClaim())
+                      return;
+                    if (auto self = weak.lock()) {
+                      self->enqueueStateEvent(
+                          self,
+                          [raw = self.get(),
+                           rc,
+                           sequenceNumber,
+                           ctx = std::move(ctx)]() mutable {
+                            raw->onData(sequenceNumber, rc, std::move(ctx));
+                          });
+                    }
+                  })
+              .callbackData(ptr)
+              .build();
+      dataRequests_.push_back(std::move(receive));
+      // A grant can complete immediately. Both the destination pin and DONE
+      // receive are established before its bytes become visible to the peer.
+      auto request =
+          endpointRef_->endpoint_
+              ->tagSendBuilder(
+                  grant.get(),
+                  grant->wireSize(),
+                  ucxx::Tag{ptr->ticket.tag(partitionKeyHash_)})
+              .pythonFuture(false)
+              .callbackFunction(
+                  [arena, weak](ucs_status_t rc, std::shared_ptr<void>) {
+                    if (rc != UCS_OK) {
+                      ++arena->errors;
+                      if (auto self = weak.lock()) {
+                        self->enqueueStateEvent(self, [raw = self.get()] {
+                          if (!raw->closed_.load()) {
+                            raw->queue_->setError("CPU PUT grant failed");
+                            raw->deliverEndMarker();
+                            raw->setState(ReceiverState::Done);
+                          }
+                        });
+                      }
+                    }
+                  })
+              .callbackData(grant)
+              .build();
+      remoteRequests_.push_back(std::move(request));
+      ++arena->grants;
+      if (getState() != ReceiverState::DrainingAfterAbort)
+        pullWindow_.framesPosted(sequenceNumber);
+    } catch (const std::exception& e) {
+      ++arena->errors;
+      queue_->setError(fmt::format("CPU PUT receive failed: {}", e.what()));
+      deliverEndMarker();
+      setState(ReceiverState::Done);
+    }
+    return;
+  }
   if (cpuReadsRemote(remoteMode_)) {
     try {
-      const bool direct = remoteMode_ == CpuGetMode::Direct;
+      const bool direct = cpuDirectPages(remoteMode_);
       if (!direct) {
         VELOX_CHECK_EQ(numFrames, 1);
       }
@@ -1491,6 +1586,20 @@ void UcxCpuRowExchangeSource::onData(
     if (remoteMode_ != CpuGetMode::Off) {
       auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
       VELOX_CHECK_NOT_NULL(arena);
+      if (remoteMode_ == CpuGetMode::Put) {
+        if (!ptr->actualPut.matches(ptr->expectedPut) ||
+            !arena->receive->retire(ptr->actualPut.target)) {
+          ++arena->errors;
+          queue_->setError(
+              "Invalid CPU PUT completion; destination quarantined");
+          deliverEndMarker();
+          setState(ReceiverState::Done);
+          return;
+        }
+        ++arena->done;
+        if (ptr->metadataNs)
+          ptr->lastFrameNs = CpuRowBundleObservation::now();
+      }
       ++arena->received;
       arena->bytes += ptr->metadata.dataSizeBytes;
       if (cpuReadsRemote(remoteMode_)) {

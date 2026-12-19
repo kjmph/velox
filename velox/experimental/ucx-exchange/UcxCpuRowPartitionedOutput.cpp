@@ -282,7 +282,7 @@ class UcxVectorStreamGroup final {
     if (retainMemory) {
       retainedArena_ = std::make_unique<UcxRetainedStreamArena>(
           pool, retainMemory, maxRetainedBytes);
-    } else if (cpuGetMode() == CpuGetMode::Direct) {
+    } else if (cpuDirectPages(cpuGetMode())) {
       // Use the normal scratch arena, but keep the serializer directly so
       // we can ask for its wire size bound without materializing an IOBuf.
       directArena_ = std::make_unique<StreamArena>(pool);
@@ -515,7 +515,7 @@ BlockingReason UcxCpuRowPartitionedOutput::Destination::flush(
   // PartitionedOutput path even though CPU UCX uses a different queue manager.
   auto listener =
       exec::DefaultOutputBufferManager::getInstanceRef()->newListener();
-  if (cpuGetMode() == CpuGetMode::Direct) {
+  if (cpuDirectPages(cpuGetMode())) {
     auto communicator = Communicator::getInstance();
     VELOX_CHECK(communicator->progressReady(), "CPU GET pool not ready");
     auto arena = communicator->cpuGetArena(0);

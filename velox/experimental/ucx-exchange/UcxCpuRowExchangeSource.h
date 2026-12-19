@@ -128,6 +128,8 @@ class UcxCpuRowExchangeSource
     int64_t lastFrameNs{0};
     UcxCpuRowMetadataMsg metadata;
     CpuGetTicket ticket;
+    CpuPutDone expectedPut;
+    CpuPutDone actualPut;
     std::shared_ptr<CpuGetRemote> remote;
     std::vector<std::shared_ptr<uint8_t>> frameBufs;
     std::unique_ptr<CpuRowFrameCompletionTracker> completion;

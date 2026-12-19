@@ -119,6 +119,45 @@ void layoutBoundaries() {
   }
 }
 
+void putBoundaries() {
+  if (cpuReceiveArena(cpuGetMode())) {
+    const uint8_t wire = (cpuGetMode() == CpuGetMode::Put ? 0xc0 : 0xb0) |
+        (cpuDirectLayout().wireMode & 15);
+    check(cpuRowFetchWireMode(true) == wire && cpuRowFetchWireMode(false) == 5);
+  }
+  CpuGetSlots tx, rx;
+  auto src = tx.reserve(12, 49).value();
+  auto dst = rx.reserve(12, 49).value();
+  auto words = CpuPutOffer::encode(src);
+  check(CpuPutOffer::decode(words, 12, 49).matches(src));
+  mustThrow([&] { CpuPutOffer::decode(words, 13, 49); });
+  mustThrow([&] { CpuPutOffer::decode(words, 12, 48); });
+  words.pop_back();
+  mustThrow([&] { CpuPutOffer::decode(words, 12, 49); });
+  CpuPutGrant grant;
+  grant.done = {src, dst};
+  grant.base = 65536;
+  grant.offset = CpuPutGrant::kReceiveBytes - src.bytes;
+  grant.keyBytes = 2;
+  grant.key[2] = 0xad;
+  grant.validate(src);
+  for (size_t n = 0; n < grant.wireSize(); ++n) {
+    CpuPutGrant received{};
+    std::memcpy(static_cast<void*>(&received), &grant, n);
+    mustThrow([&] { received.validate(src); });
+  }
+  ++grant.offset;
+  mustThrow([&] { grant.validate(src); });
+  --grant.offset;
+  auto old = grant.done;
+  check(rx.retire(dst));
+  grant.done.target = rx.reserve(12, 49).value();
+  check(!old.matches(grant.done) && !rx.retire(old.target));
+  ++grant.done.source.generation;
+  mustThrow([&] { grant.validate(src); });
+  check(tx.retire(src) && rx.retire(grant.done.target));
+}
+
 void directBoundaries() {
   constexpr size_t unit = CpuDirectPool::kUnit;
   auto pool = std::make_shared<CpuDirectPool>(4 * unit);
@@ -295,6 +334,7 @@ void admissionStress(size_t rounds) {
 } // namespace
 
 int main(int argc, char** argv) {
+  putBoundaries();
   boundaries();
   layoutBoundaries();
   directBoundaries();

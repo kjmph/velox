@@ -102,6 +102,10 @@ inline uint8_t cpuRowFetchWireMode(bool remote = false) {
     if (cpuGetMode() == CpuGetMode::Direct) {
       return cpuDirectLayout().wireMode;
     }
+    if (cpuReceiveArena(cpuGetMode())) {
+      return (cpuGetMode() == CpuGetMode::Put ? 0xc0 : 0xb0) |
+          (cpuDirectLayout().wireMode & 0xf);
+    }
     return 0xa0 | static_cast<uint8_t>(cpuGetMode());
   }
   return static_cast<uint8_t>(cpuRowFetchMode()) + cpuRowFetchDepth() - 1;

@@ -408,8 +408,13 @@ void Communicator::runImpl() {
         "Mapped CPU tests require four polling lanes and pull/4");
   }
 #endif
-  const auto direct = mapped && cpuGetMode() == CpuGetMode::Direct
+  const auto direct = mapped && cpuDirectPages(cpuGetMode())
       ? std::make_shared<CpuDirectPool>()
+      : nullptr;
+  // Keep remote-write access separate from serializer pages. Both comparison
+  // arms use identical registered destination placement and capacity.
+  const auto receive = mapped && cpuReceiveArena(cpuGetMode())
+      ? std::make_shared<CpuDirectPool>(CpuPutGrant::kReceiveBytes)
       : nullptr;
   auto stopAdmissions = folly::makeGuard([&] {
     if (direct) {
@@ -434,6 +439,10 @@ void Communicator::runImpl() {
       lane.context = ucxx::contextBuilder(features).build();
       if (mapped) {
         lane.arena = std::make_shared<CpuGetArena>(lane.context, direct);
+        if (receive) {
+          lane.arena->receive =
+              std::make_shared<CpuGetArena>(lane.context, receive, true);
+        }
       }
     }
 
@@ -642,6 +651,7 @@ void Communicator::runImpl() {
         remoteTick = now;
         uint64_t pub = 0, rel = 0, rx = 0, bytes = 0, errors = 0, live = 0;
         uint64_t directBytes = 0, stagedBytes = 0, reads = 0, streams = 0;
+        uint64_t writes = 0, flushes = 0, grants = 0, done = 0, targets = 0;
         for (size_t i = 0; i < progressLayout_.size(); ++i) {
           auto& arena = *lanes_[i].arena;
           pub += arena.published.load();
@@ -654,6 +664,20 @@ void Communicator::runImpl() {
           stagedBytes += arena.stagedBytes.load();
           reads += arena.reads.load();
           streams += arena.streams.load();
+          if (receive) {
+            writes += arena.writes.load();
+            flushes += arena.flushes.load();
+            grants += arena.grants.load();
+            done += arena.done.load();
+            targets += arena.receive->slots.active();
+          }
+        }
+        if (receive) {
+          const auto s = receive->stats();
+          LOG(INFO) << "VERA_PUT_V1 " << ::getpid() << " " << remoteSeq + 1
+                    << " " << receive->size() << " " << s.used << " " << s.peak
+                    << " " << targets << " " << grants << " " << writes << " "
+                    << flushes << " " << done;
         }
         if (direct) {
           const auto s = direct->stats();

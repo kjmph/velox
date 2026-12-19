@@ -19,6 +19,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+#include <ucxx/request_flush.h>
+#include <ucxx/request_flush_builder.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -91,6 +93,9 @@ struct CpuRowMultiSendState {
   std::shared_ptr<CpuGetArena> arena;
   CpuGetTicket ticket;
   CpuGetTicket release;
+  std::unique_ptr<CpuPutGrant> grant;
+  CpuPutDone done;
+  std::shared_ptr<CpuGetRemote> writer;
   CpuRowSlotTrace::Row trace{};
   std::vector<CpuRowSendFrame> frames;
   std::unique_ptr<CpuRowFrameCompletionTracker> completion;
@@ -533,7 +538,7 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
       return;
     }
     const bool pull = cpuRowFetchMode() == CpuRowFetchMode::Pull;
-    const bool needsGrant = pull && !cpuReadsRemote(remoteMode_);
+    const bool needsGrant = pull && !cpuPublishesReady(remoteMode_);
     if (needsGrant && !fetchGate_.ready && !fetchReceive_) {
       receiveFetch();
     }
@@ -653,7 +658,7 @@ void UcxCpuRowExchangeServer::sendData(
     chunks.push_back(std::move(firstChunk));
     const auto targetBytes = cpuRowBundleTargetBytes();
     while (combinedBytes < targetBytes &&
-           (remoteMode_ != CpuGetMode::Direct ||
+           (!cpuDirectPages(remoteMode_) ||
             chunks.size() < CpuGetTicket::kMaxRanges)) {
       VELOX_CHECK_NOT_NULL(
           outputQueue_, "CPU row output queue is missing while bundling");
@@ -685,7 +690,7 @@ void UcxCpuRowExchangeServer::sendData(
     }
     multiState->arena = arena;
     multiState->ticket = *ticket;
-    if (remoteMode_ == CpuGetMode::Direct) {
+    if (cpuDirectPages(remoteMode_)) {
       offsets.reserve(chunks.size());
       for (const auto& chunk : chunks) {
         const auto& page = chunk->directPage;
@@ -793,7 +798,38 @@ void UcxCpuRowExchangeServer::sendData(
   for (const auto& f : multiState->frames) {
     metadataMsg.frameSizes.push_back(static_cast<WireDataSizeType>(f.len));
   }
-  if (cpuReadsRemote(remoteMode_)) {
+  if (remoteMode_ == CpuGetMode::Put) {
+    metadataMsg.remainingBytes = CpuPutOffer::encode(multiState->ticket);
+    multiState->grant = std::make_unique<CpuPutGrant>();
+    auto weak = weak_from_this();
+    auto once = std::make_shared<CpuRowCallbackOnce>();
+    // Arm the reply before publishing the offer. The data tag is reserved
+    // for the post-flush DONE, never used for payloads in this mode.
+    auto request =
+        endpointRef_->endpoint_
+            ->tagRecvBuilder(
+                multiState->grant.get(),
+                sizeof(CpuPutGrant),
+                ucxx::Tag{multiState->ticket.tag(partitionKeyHash_)},
+                ucxx::TagMaskFull)
+            .pythonFuture(false)
+            .callbackFunction([weak, once](
+                                  ucs_status_t status,
+                                  std::shared_ptr<void> arg) {
+              if (!once->tryClaim())
+                return;
+              if (auto self = weak.lock()) {
+                self->enqueueStateEvent(
+                    self,
+                    [raw = self.get(), status, arg = std::move(arg)]() mutable {
+                      raw->putGranted(status, std::move(arg));
+                    });
+              }
+            })
+            .callbackData(multiState)
+            .build();
+    releases_.push_back(std::move(request));
+  } else if (cpuReadsRemote(remoteMode_)) {
     auto ready = multiState->arena->ready(multiState->ticket);
     ready.offsets = std::move(offsets);
     metadataMsg.remainingBytes = ready.encode();
@@ -896,7 +932,7 @@ void UcxCpuRowExchangeServer::sendData(
 
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
   for (size_t frameIdx = 0;
-       !cpuReadsRemote(remoteMode_) && frameIdx < numFrames;
+       !cpuPublishesReady(remoteMode_) && frameIdx < numFrames;
        ++frameIdx) {
     auto& frame = multiState->frames[frameIdx];
     // Frames within one bundle share the same tag. UCX guarantees
@@ -1058,6 +1094,147 @@ void UcxCpuRowExchangeServer::maybeFinish() {
   if (finalMetadataCompleted_ && inFlightSends_ == 0 &&
       getState() != ServerState::Done) {
     setState(ServerState::Done);
+  }
+}
+
+// All three transitions run on the dispatch owner. A failed/abandoned PUT
+// must not send DONE: its destination stays pinned until process exit.
+void UcxCpuRowExchangeServer::putGranted(
+    ucs_status_t status,
+    std::shared_ptr<void> arg) {
+  if (closed_.load())
+    return;
+  if (status != UCS_OK) {
+    sendComplete(status, std::move(arg));
+    return;
+  }
+  auto s = std::static_pointer_cast<CpuRowMultiSendState>(arg);
+  try {
+    const auto& grant = *s->grant;
+    if (!putKey_) {
+      putKey_ = std::make_shared<CpuGetRemote>(
+          endpointRef_->endpoint_, grant, s->ticket);
+      putKey_->requireRc();
+      ++s->arena->streams;
+    }
+    putKey_->checkTarget(grant, s->ticket);
+    s->writer = putKey_;
+    s->done = grant.done;
+    auto weak = weak_from_this();
+    uint64_t pos = 0;
+    for (size_t i = 0; i < s->frames.size(); ++i) {
+      const auto& f = s->frames[i];
+      auto request =
+          s->writer->writeDirect(f.ptr, grant, pos, f.len)
+              .pythonFuture(false)
+              .callbackFunction(
+                  [weak, i](ucs_status_t rc, std::shared_ptr<void> ctx) {
+                    auto batch =
+                        std::static_pointer_cast<CpuRowMultiSendState>(ctx);
+                    auto result = batch->completion->complete(i, rc);
+                    if (result.state !=
+                        CpuRowFrameCompletionTracker::State::kComplete)
+                      return;
+                    if (auto self = weak.lock()) {
+                      self->enqueueStateEvent(
+                          self,
+                          [raw = self.get(),
+                           rc = result.finalStatus,
+                           ctx = std::move(ctx)]() mutable {
+                            raw->putLocal(rc, std::move(ctx));
+                          });
+                    }
+                  })
+              .callbackData(s)
+              .build();
+      dataRequests_.push_back(std::move(request));
+      pos += f.len;
+      ++s->arena->writes;
+    }
+    VELOX_CHECK_EQ(pos, s->ticket.bytes);
+    s->grant.reset();
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "CPU PUT grant or submission failed: " << e.what();
+    sendComplete(UCS_ERR_IO_ERROR, std::move(arg));
+  }
+}
+
+void UcxCpuRowExchangeServer::putLocal(
+    ucs_status_t status,
+    std::shared_ptr<void> arg) {
+  if (closed_.load())
+    return;
+  if (status != UCS_OK) {
+    sendComplete(status, std::move(arg));
+    return;
+  }
+  // Local write completion alone does not make receiver bytes readable.
+  try {
+    auto weak = weak_from_this();
+    auto once = std::make_shared<CpuRowCallbackOnce>();
+    auto request =
+        endpointRef_->endpoint_->flushBuilder()
+            .pythonFuture(false)
+            .callbackFunction(
+                [weak, once](ucs_status_t rc, std::shared_ptr<void> ctx) {
+                  if (!once->tryClaim())
+                    return;
+                  if (auto self = weak.lock()) {
+                    self->enqueueStateEvent(
+                        self,
+                        [raw = self.get(), rc, ctx = std::move(ctx)]() mutable {
+                          raw->putFlushed(rc, std::move(ctx));
+                        });
+                  }
+                })
+            .callbackData(arg)
+            .build();
+    dataRequests_.push_back(std::move(request));
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "CPU PUT flush submission failed: " << e.what();
+    sendComplete(UCS_ERR_IO_ERROR, std::move(arg));
+  }
+}
+
+void UcxCpuRowExchangeServer::putFlushed(
+    ucs_status_t status,
+    std::shared_ptr<void> arg) {
+  if (closed_.load())
+    return;
+  if (status != UCS_OK) {
+    sendComplete(status, std::move(arg));
+    return;
+  }
+  auto s = std::static_pointer_cast<CpuRowMultiSendState>(arg);
+  ++s->arena->flushes;
+  try {
+    auto weak = weak_from_this();
+    auto once = std::make_shared<CpuRowCallbackOnce>();
+    auto request =
+        endpointRef_->endpoint_
+            ->tagSendBuilder(
+                &s->done,
+                sizeof(s->done),
+                ucxx::Tag{getDataTag(partitionKeyHash_, s->ticket.sequence)})
+            .pythonFuture(false)
+            .callbackFunction(
+                [weak, once](ucs_status_t rc, std::shared_ptr<void> ctx) {
+                  if (!once->tryClaim())
+                    return;
+                  if (auto self = weak.lock()) {
+                    self->enqueueStateEvent(
+                        self,
+                        [raw = self.get(), rc, ctx = std::move(ctx)]() mutable {
+                          raw->sendComplete(rc, std::move(ctx));
+                        });
+                  }
+                })
+            .callbackData(arg)
+            .build();
+    dataRequests_.push_back(std::move(request));
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "CPU PUT completion submission failed: " << e.what();
+    sendComplete(UCS_ERR_IO_ERROR, std::move(arg));
   }
 }
 

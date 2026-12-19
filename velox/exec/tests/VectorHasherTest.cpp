@@ -491,6 +491,52 @@ TEST_F(VectorHasherTest, stringDistinctOverflow) {
   }
 }
 
+TEST_F(VectorHasherTest, joinDriverDistinctLimit) {
+  auto build = [&](vector_size_t count, int64_t start, uint32_t limit) {
+    auto hasher = VectorHasher::create(BIGINT(), 0);
+    if (limit != 0) {
+      hasher->setJoinDistinctLimit(limit);
+    }
+    // Include a duplicate: only distinct keys should consume capacity.
+    auto values = makeFlatVector<int64_t>(
+        count + 1, [=](vector_size_t row) { return start + row % count; });
+    SelectivityVector rows(values->size());
+    raw_vector<uint64_t> hashes(values->size());
+    hasher->decode(*values, rows);
+    hasher->computeValueIds(rows, hashes);
+    return hasher;
+  };
+
+  for (uint32_t limit : {0, 100'000, 250'000}) {
+    const vector_size_t cap = limit == 0 ? 100'000 : limit;
+    auto exact = build(cap, 0, limit);
+    EXPECT_FALSE(exact->distinctOverflowed());
+    EXPECT_EQ(exact->numUniqueValues(), static_cast<size_t>(cap));
+    EXPECT_NE(exact->getFilter(false), nullptr);
+    auto overflow = build(cap + 1, 0, limit);
+    EXPECT_TRUE(overflow->distinctOverflowed());
+    EXPECT_EQ(overflow->getFilter(false), nullptr);
+  }
+
+  // Keep the 199,303-key build fixed; vary only its driver split.
+  for (uint32_t limit : {100'000, 250'000}) {
+    for (vector_size_t first : {100'000, 100'001, 190'000}) {
+      auto left = build(first, 0, limit);
+      auto right = build(199'303 - first, first, limit);
+      const bool lost = static_cast<uint32_t>(first) > limit;
+      right->merge(*left, 1'000'000);
+      EXPECT_EQ(right->distinctOverflowed(), lost);
+      EXPECT_EQ(right->getFilter(false) == nullptr, lost);
+      if (!lost) {
+        EXPECT_EQ(right->numUniqueValues(), 199'303);
+      }
+    }
+  }
+  auto left = build(100'001, 0, 250'000);
+  left->merge(*build(99'302, 100'001, 250'000), 150'000);
+  EXPECT_TRUE(left->distinctOverflowed());
+}
+
 TEST_F(VectorHasherTest, integerIds) {
   auto vector = BaseVector::create(BIGINT(), 100, pool());
   auto ints = vector->as<FlatVector<int64_t>>();

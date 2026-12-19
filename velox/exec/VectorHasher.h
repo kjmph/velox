@@ -373,6 +373,20 @@ class VectorHasher {
     return numDistinct();
   }
 
+  // Configure only the initial analysis of this driver's BIGINT join key.
+  // The separate limit in merge() continues to bound the combined set.
+  void setJoinDistinctLimit(uint32_t limit) {
+    VELOX_CHECK(empty() && !distinctOverflow_);
+    VELOX_CHECK(
+        typeKind_ == TypeKind::BIGINT && !typeProvidesCustomComparison_);
+    VELOX_CHECK(limit == kMaxDistinct || limit == 250'000);
+    localDistinctLimit_ = limit;
+  }
+
+  bool distinctOverflowed() const {
+    return distinctOverflow_;
+  }
+
  private:
   static constexpr uint32_t kStringASRangeMaxSize = 7;
   static constexpr uint32_t kStringBufferUnitSize = 1024;
@@ -504,7 +518,7 @@ class VectorHasher {
       UniqueValue unique(normalized);
       unique.setId(uniqueValues_.size() + 1);
       if (uniqueValues_.insert(unique).second) {
-        if (uniqueValues_.size() > kMaxDistinct) {
+        if (uniqueValues_.size() > localDistinctLimit_) {
           setDistinctOverflow();
         }
       }
@@ -672,6 +686,7 @@ class VectorHasher {
   // True when range or distinct mapping is not possible or practical.
   bool rangeOverflow_ = false;
   bool distinctOverflow_ = false;
+  uint32_t localDistinctLimit_{kMaxDistinct};
 
   // Bounds of the range if 'isRange_' is true.
   int64_t min_ = 1;

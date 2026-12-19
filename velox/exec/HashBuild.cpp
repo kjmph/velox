@@ -16,6 +16,8 @@
 
 #include "velox/exec/HashBuild.h"
 #include <fmt/format.h>
+#include <folly/String.h>
+#include <cstdlib>
 #include "velox/common/base/Counters.h"
 #include "velox/common/base/StatsReporter.h"
 #include "velox/common/testutil/TestValue.h"
@@ -30,6 +32,26 @@ using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::exec {
 namespace {
+// Opt in once per process. No change to grouping, multi-key joins or the
+// normal merge limit. Reject a typo rather than time the wrong arm.
+uint32_t localJoinDistinctLimit(const VectorHasher& key) {
+  static const uint32_t limit = []() -> uint32_t {
+    const char* value = std::getenv("VELOX_JOIN_DRIVER_DISTINCT_LIMIT");
+    if (!value) {
+      return 0;
+    }
+    const auto text = folly::trimWhitespace(folly::StringPiece(value));
+    VELOX_USER_CHECK(
+        text == "100000" || text == "250000",
+        "VELOX_JOIN_DRIVER_DISTINCT_LIMIT must be 100000 or 250000");
+    return text == "100000" ? 100'000 : 250'000;
+  }();
+  return key.typeKind() == TypeKind::BIGINT &&
+          !key.type()->providesCustomComparison()
+      ? limit
+      : 0;
+}
+
 // Map HashBuild 'state' to the corresponding driver blocking reason.
 BlockingReason fromStateToBlockingReason(HashBuild::State state) {
   switch (state) {
@@ -245,6 +267,12 @@ void HashBuild::setupTable() {
   for (vector_size_t i = 0; i < numKeys; ++i) {
     keyHashers.emplace_back(
         VectorHasher::create(tableType_->childAt(i), keyChannels_[i]));
+  }
+
+  if (numKeys == 1) {
+    if (const auto limit = localJoinDistinctLimit(*keyHashers.front())) {
+      keyHashers.front()->setJoinDistinctLimit(limit);
+    }
   }
 
   const auto numDependents = tableType_->size() - numKeys;
@@ -929,6 +957,40 @@ bool HashBuild::finishHashBuild() {
   //  it might decide it is not going to trigger parallel join build.
   const bool allowParallelJoinBuild =
       !otherTables.empty() && spillPartitions.empty();
+
+  // All build drivers have rendezvoused and transferred ownership to us.
+  // Sample once, before prepareJoinTable merges the driver-local hashers.
+  if (table_->hashers().size() == 1 && spillPartitions.empty()) {
+    const auto limit = localJoinDistinctLimit(*table_->hashers().front());
+    if (limit != 0) {
+      int64_t active = 0;
+      int64_t overflow = 0;
+      int64_t peakRows = 0;
+      int64_t peakDistinctFloor = 0;
+      const auto observe = [&](const BaseHashTable& table) {
+        const auto& key = *table.hashers().front();
+        const int64_t rows = table.rows()->numRows();
+        active += rows != 0;
+        overflow += key.distinctOverflowed();
+        peakRows = std::max(peakRows, rows);
+        // Overflow clears the set. Don't claim we know the final NDV.
+        peakDistinctFloor = std::max<int64_t>(
+            peakDistinctFloor,
+            key.distinctOverflowed() ? limit + 1 : key.numUniqueValues());
+      };
+      observe(*table_);
+      for (const auto& other : otherTables) {
+        observe(*other);
+      }
+      auto stats = stats_.wlock();
+      stats->addRuntimeStat("veraLocalLimit", RuntimeCounter(limit));
+      stats->addRuntimeStat("veraActiveDrivers", RuntimeCounter(active));
+      stats->addRuntimeStat("veraPeakRows", RuntimeCounter(peakRows));
+      stats->addRuntimeStat(
+          "veraPeakDistinctFloor", RuntimeCounter(peakDistinctFloor));
+      stats->addRuntimeStat("veraOverflows", RuntimeCounter(overflow));
+    }
+  }
 
   SCOPE_EXIT {
     // Make a guard to release the unused memory reservation since we have

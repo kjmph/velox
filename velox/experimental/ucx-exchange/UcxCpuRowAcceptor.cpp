@@ -214,8 +214,10 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
   // before sending this ACK. In pull mode a matching sequenced grant is
   // also required for every committed response, including natural EOS.
   auto responseStatus = CpuRowHandshakeResponseStatus::kServerUnavailable;
-  // Do not silently benchmark a bootstrap fallback on the dedicated lane.
-  const bool dataPathMatches = !layout.dedicatedShm() || !sameHost ||
+  // Neither experiment may silently benchmark the bootstrap endpoint.
+  const bool dataPathMatches =
+      !(layout.dedicatedShm() || communicator->requireLocalAddress()) ||
+      !sameHost ||
       dataEndpointMode == CpuRowDataEndpointMode::kSameHostWorkerAddress;
   const auto flow = cpuRowFetchWireMode(!sameHost);
   if (progressMatches && dataPathMatches && parsedHandshake.fetchMode == flow) {

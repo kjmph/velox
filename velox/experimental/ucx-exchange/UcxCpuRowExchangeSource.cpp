@@ -582,7 +582,10 @@ void UcxCpuRowExchangeSource::setEndpoint(
 }
 
 void UcxCpuRowExchangeSource::sendHandshake() {
-  std::string workerAddress = communicator_->getWorkerAddress();
+  const auto& layout = communicator_->progressLayout();
+  const auto target = layout.route(host_, port_);
+  std::string workerAddress =
+      communicator_->getWorkerAddress(!target.crossHost);
   VELOX_CHECK_LE(
       workerAddress.size(),
       std::numeric_limits<uint32_t>::max(),
@@ -590,8 +593,6 @@ void UcxCpuRowExchangeSource::sendHandshake() {
       workerAddress.size());
 
   CpuRowHandshakeHeader header{};
-  const auto& layout = communicator_->progressLayout();
-  const auto target = layout.route(host_, port_);
   const auto flow = cpuRowFetchWireMode(target.crossHost);
   if (layout.enabled()) {
     header.headerSize += 2;
@@ -826,7 +827,8 @@ void UcxCpuRowExchangeSource::onHandshakeResponse(
   if (response.fetchMode != cpuRowFetchWireMode(target.crossHost) ||
       response.progress != layout.receipt(target.remote) ||
       endpointRef_->progressLane != target.local ||
-      (layout.dedicatedShm() && !target.crossHost &&
+      ((layout.dedicatedShm() || communicator_->requireLocalAddress()) &&
+       !target.crossHost &&
        response.dataEndpointMode !=
            CpuRowDataEndpointMode::kSameHostWorkerAddress) ||
       (target.crossHost &&
@@ -904,7 +906,7 @@ void UcxCpuRowExchangeSource::onDataEndpointAck(
     setState(ReceiverState::Done);
   } else {
     communicator_->logUnexpectedSameHostEndpointTransport(
-        endpointRef_, dataEndpointPeerHostIdHash_);
+        endpointRef_, dataEndpointPeerHostIdHash_, port_);
   }
 }
 

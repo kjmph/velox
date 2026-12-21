@@ -139,11 +139,16 @@ class Communicator {
   /// transport. This is diagnostic only and does not change endpoint selection.
   void logUnexpectedSameHostEndpointTransport(
       const std::shared_ptr<EndpointRef>& endpointRef,
-      uint32_t peerHostIdHash) const;
+      uint32_t peerHostIdHash,
+      uint16_t peerPort = 0) const;
+
+  bool requireLocalAddress() const {
+    return localAddressExperiment_;
+  }
 
   /// Returns this process' cached serialized UCX worker address, or an empty
   /// string when worker-address endpoints are unavailable.
-  [[nodiscard]] std::string getWorkerAddress() const;
+  [[nodiscard]] std::string getWorkerAddress(bool sameHost = true) const;
 
   /// Returns a stable same-host transport identity hash. Equal non-zero values
   /// mean two Communicators are expected to share the host/namespace setup
@@ -272,6 +277,10 @@ class Communicator {
   // to schedule another callback on the UCXX progress thread.
   mutable std::mutex workerAddressMutex_;
   std::string workerAddress_;
+  // Immutable selection after startup. Never restrict bootstrap or remote RMA.
+  bool localAddressExperiment_{false};
+  bool localMemoryOnly_{false};
+  std::string memoryAddress_;
   uint16_t port_;
   std::string coordinatorURL_;
   Acceptor acceptor_;

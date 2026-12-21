@@ -278,6 +278,13 @@ std::shared_ptr<Communicator> Communicator::initAndGet(
     bool poolEnabled = false;
 #ifndef VELOX_ENABLE_CUDF
     const auto layout = CpuProgressLayout::fromEnvironment(port);
+    const char* addressMode = std::getenv("VELOX_UCX_CPU_LOCAL_ADDRESS");
+    if (addressMode) {
+      const std::string_view mode(addressMode);
+      VELOX_CHECK(
+          layout.enabled() && (mode == "all" || mode == "memory"),
+          "Expected CPU local address all or memory with explicit lanes");
+    }
     if (const auto* value = std::getenv("VELOX_UCX_CPU_FRAME_POOL")) {
       const std::string_view mode(value);
       VELOX_CHECK(mode == "0" || mode == "1", "Expected CPU frame pool 0 or 1");
@@ -288,6 +295,9 @@ std::shared_ptr<Communicator> Communicator::initAndGet(
     instancePtr_ = std::shared_ptr<Communicator>(new Communicator(poolEnabled));
 #ifndef VELOX_ENABLE_CUDF
     instancePtr_->progressLayout_ = layout;
+    instancePtr_->localAddressExperiment_ = addressMode != nullptr;
+    instancePtr_->localMemoryOnly_ =
+        addressMode && std::string_view(addressMode) == "memory";
 #endif
     instancePtr_->port_ = port;
     instancePtr_->coordinatorURL_ = coordinatorURL;
@@ -577,6 +587,42 @@ void Communicator::runImpl() {
     LOG(WARNING)
         << "Could not cache UCX worker address: unknown error; same-host CPU "
            "exchanges will use the listener endpoint";
+  }
+
+  if (localAddressExperiment_) {
+    VELOX_CHECK(!getWorkerAddress(false).empty(), "Missing CPU worker address");
+    if (localMemoryOnly_) {
+#if UCP_API_VERSION >= UCP_VERSION(1, 23)
+      // Only this second address goes to local peers. The worker itself
+      // still needs all devices for the remote progress lane it also owns.
+      auto worker = lanes_[0].worker->getHandle();
+      ucp_worker_attr_t attrs{};
+      attrs.field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS |
+          UCP_WORKER_ATTR_FIELD_ADDRESS_DEVICE_NAME;
+      attrs.address_device_name = "memory";
+      const auto status = ucp_worker_query(worker, &attrs);
+      VELOX_CHECK(
+          status == UCS_OK,
+          "Failed to pack memory address: {}",
+          ucs_status_string(status));
+      auto release = folly::makeGuard(
+          [&] { ucp_worker_release_address(worker, attrs.address); });
+      VELOX_CHECK(
+          attrs.address && attrs.address_length &&
+              attrs.address_length <= kMaxCpuRowWorkerAddressBytes,
+          "Invalid memory address length {}",
+          attrs.address_length);
+      std::lock_guard<std::mutex> lock(workerAddressMutex_);
+      memoryAddress_.assign(
+          reinterpret_cast<const char*>(attrs.address), attrs.address_length);
+      VELOX_CHECK(
+          memoryAddress_ != workerAddress_, "UCX ignored the memory filter");
+#else
+      VELOX_FAIL("CPU memory-only worker addresses require UCX 1.23");
+#endif
+    }
+    LOG(INFO) << "VERA_LOCAL_ADDR_V1 " << ::getpid() << " "
+              << (localMemoryOnly_ ? "memory" : "all") << " " << port_;
   }
 
   auto finish = [this](size_t index) {
@@ -1062,9 +1108,37 @@ Communicator::createSameHostEndpointRefFromWorkerAddress(
 
 void Communicator::logUnexpectedSameHostEndpointTransport(
     const std::shared_ptr<EndpointRef>& endpointRef,
-    uint32_t peerHostIdHash) const {
+    uint32_t peerHostIdHash,
+    uint16_t peerPort) const {
   if (endpointRef == nullptr || endpointRef->endpoint_ == nullptr ||
       !hasSameHostTransportIdentity(peerHostIdHash)) {
+    return;
+  }
+  if (localAddressExperiment_) {
+    // The data ACK has completed. Inspect the actual endpoint, never a
+    // listener's temporary TCP config or a protocol-selection estimate.
+    std::call_once(endpointRef->localAddressReceipt, [&] {
+      std::array<ucp_transport_entry_t, 32> entries{};
+      ucp_ep_attr_t attrs{};
+      attrs.field_mask = UCP_EP_ATTR_FIELD_TRANSPORTS;
+      attrs.transports.entries = entries.data();
+      attrs.transports.num_entries = entries.size();
+      attrs.transports.entry_size = sizeof(ucp_transport_entry_t);
+      auto* handle = endpointRef->endpoint_->getHandle();
+      std::vector<std::string> lanes;
+      if (handle && ucp_ep_query(handle, &attrs) == UCS_OK &&
+          attrs.transports.num_entries < entries.size()) {
+        for (unsigned i = 0; i < attrs.transports.num_entries; ++i) {
+          const auto& entry = entries[i];
+          lanes.emplace_back(
+              std::string(entry.transport_name ? entry.transport_name : "?") +
+              "/" + (entry.device_name ? entry.device_name : "?"));
+        }
+      }
+      LOG(INFO) << "VERA_LOCAL_EP_V1 " << ::getpid() << " " << port_ << " "
+                << peerPort << " "
+                << (lanes.empty() ? "INVALID" : folly::join(",", lanes));
+    });
     return;
   }
   logUnexpectedSameHostTransport(
@@ -1074,9 +1148,9 @@ void Communicator::logUnexpectedSameHostEndpointTransport(
       peerHostIdHash);
 }
 
-std::string Communicator::getWorkerAddress() const {
+std::string Communicator::getWorkerAddress(bool sameHost) const {
   std::lock_guard<std::mutex> lock(workerAddressMutex_);
-  return workerAddress_;
+  return sameHost && localMemoryOnly_ ? memoryAddress_ : workerAddress_;
 }
 
 void Communicator::removeEndpointRef(std::shared_ptr<EndpointRef> ep) {

@@ -79,6 +79,8 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
 
   const std::shared_ptr<ucxx::Endpoint> endpoint_;
   const size_t progressLane;
+  // One diagnostic receipt per established endpoint, not per transfer.
+  std::once_flag localAddressReceipt;
 
  private:
   /// The peer's actual IP address extracted from the connection request.

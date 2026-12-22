@@ -108,10 +108,19 @@ class UcxCpuRowExchangeQueue {
   // Called under mutex(). Callbacks schedule work only after unlocking.
   CpuRowFetchBudget fetchBudget;
   folly::F14FastMap<const void*, std::function<void()>> fetchWaiters;
+  void eraseFetchWaiterLocked(const void* source) {
+    if (fetchWaiters.erase(source) && fetchWaiters.empty() &&
+        fetchBudget.byteWait.since) {
+      fetchBudget.byteWait.wake(CpuRowSlotTrace::now());
+    }
+  }
   std::vector<std::function<void()>> takeFetchWakesLocked();
 
-  void addSourceLocked() {
+  void addSourceLocked(
+      std::string_view producer = {},
+      std::string_view consumer = {}) {
     VELOX_CHECK(!noMoreSources_, "addSource called after noMoreSources");
+    fetchBudget.bind(cpuRowFetchWindow(), producer, consumer, numSources_ == 0);
     if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
       VELOX_CHECK_LT(
           static_cast<uint64_t>(numSources_),

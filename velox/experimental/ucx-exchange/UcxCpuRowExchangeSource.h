@@ -59,6 +59,10 @@ class UcxCpuRowExchangeSource
 
   virtual ~UcxCpuRowExchangeSource() = default;
 
+  std::string_view producerTaskId() const {
+    return partitionKey_.taskId;
+  }
+
   static std::shared_ptr<UcxCpuRowExchangeSource> create(
       std::string_view taskId,
       std::string_view url,

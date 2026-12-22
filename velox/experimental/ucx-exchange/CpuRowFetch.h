@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
 
@@ -147,17 +148,104 @@ struct CpuRowFrameWindows {
   }
 };
 
-// Operated under the receiving ExchangeQueue lock, identical in both arms.
+// Optional diagnostic: producer-stage:consumer-stage:GiB. Match complete
+// Presto stage IDs; other edges (including the other join input) stay at 2.
+struct CpuRowFetchWindow {
+  std::string from, to;
+  uint64_t gib{2};
+
+  static CpuRowFetchWindow parse(const char* raw, CpuRowFetchMode mode) {
+    if (!raw) {
+      return {};
+    }
+    constexpr std::string_view ws = " \t\r\n\v\f";
+    std::string_view s(raw);
+    const auto i = s.find_first_not_of(ws);
+    if (i != s.npos) {
+      s = s.substr(i, s.find_last_not_of(ws) - i + 1);
+    }
+    const auto a = s.find(':');
+    const auto b = s.rfind(':');
+    const auto valid = [](std::string_view id) {
+      return !id.empty() && id.find_first_not_of("0123456789") == id.npos;
+    };
+    if (mode != CpuRowFetchMode::Pull || a == b || !valid(s.substr(0, a)) ||
+        !valid(s.substr(a + 1, b - a - 1)) ||
+        (s.substr(b + 1) != "2" && s.substr(b + 1) != "4")) {
+      throw std::invalid_argument(
+          "VELOX_UCX_CPU_FETCH_WINDOW: use FROM:TO:2 or FROM:TO:4 with pull");
+    }
+    return {
+        std::string(s.substr(0, a)),
+        std::string(s.substr(a + 1, b - a - 1)),
+        s.back() == '4' ? 4U : 2U};
+  }
+
+  bool matches(std::string_view producer, std::string_view consumer) const {
+    const auto stage = [](std::string_view task) {
+      const auto dot = task.find('.');
+      return dot == task.npos
+          ? std::string_view{}
+          : task.substr(dot + 1, task.find('.', dot + 1) - dot - 1);
+    };
+    return !from.empty() && stage(producer) == from && stage(consumer) == to;
+  }
+};
+
+inline const CpuRowFetchWindow& cpuRowFetchWindow() {
+  static const auto window = CpuRowFetchWindow::parse(
+      std::getenv("VELOX_UCX_CPU_FETCH_WINDOW"), cpuRowFetchMode());
+  return window;
+}
+
+// Time the union of wait-list intervals within one queue, not the sum
+// over sources. No per-bundle timestamp or cross-host clock comparison.
+struct CpuRowFetchWait {
+  int64_t since{0}, nanos{0};
+  uint64_t parks{0};
+
+  void park(int64_t now) {
+    if (!since) {
+      since = now;
+    }
+    ++parks;
+  }
+
+  void wake(int64_t now) {
+    if (since) {
+      nanos += now - since;
+      since = 0;
+    }
+  }
+};
+
+// Operated under the receiving ExchangeQueue lock.
 // The reservation is conservative, NOT the sender's (unchanged) bundle target.
-// At most 32 credits across this queue. Source admission reserves room
-// for every source's configured window when no payload is queued.
+// Leave the original source-count guard in place even in the wide arm.
 struct CpuRowFetchBudget {
   static constexpr uint64_t kGrant = uint64_t{64} << 20;
   static constexpr uint64_t kLimit = uint64_t{2} << 30;
   uint64_t queued{0}, reserved{0}, peak{0};
+  uint64_t limit{kLimit}, peakQueued{0}, peakBundles{0};
+  CpuRowFetchWait byteWait, countWait;
+  bool selected{false};
+
+  void bind(
+      const CpuRowFetchWindow& window,
+      std::string_view producer,
+      std::string_view consumer,
+      bool first) {
+    const bool match = window.matches(producer, consumer);
+    if (first) {
+      selected = match;
+      limit = match ? window.gib << 30 : kLimit;
+    } else if (match != selected) {
+      throw std::logic_error("Mixed FETCH window policies on one queue");
+    }
+  }
 
   bool room() const {
-    return queued + reserved <= kLimit - kGrant;
+    return queued + reserved <= limit - kGrant;
   }
   bool acquire() {
     if (!room()) {
@@ -175,6 +263,9 @@ struct CpuRowFetchBudget {
     }
     reserved -= kGrant;
     queued += bytes;
+    if (queued > peakQueued) {
+      peakQueued = queued;
+    }
   }
 };
 

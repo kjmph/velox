@@ -136,6 +136,29 @@ BlockingReason UcxCpuRowExchange::isBlocked(ContinueFuture* future) {
   ContinueFuture dataFuture = ContinueFuture::makeEmpty();
   currentReceived_ = exchangeClient_->next(driverId_, &atEnd_, &dataFuture);
   if (currentReceived_ || atEnd_) {
+    // A single split processor owns the receipt for this shared queue.
+    // Snapshot at EOF; never hold the queue and stats locks together.
+    if (atEnd_ && processSplits_ && !cpuRowFetchWindow().from.empty()) {
+      const auto budget = [&] {
+        const auto& queue = exchangeClient_->queue();
+        std::lock_guard<std::mutex> l(queue->mutex());
+        return queue->fetchBudget;
+      }();
+      auto s = stats_.wlock();
+      using Unit = RuntimeCounter::Unit;
+      auto add = [&](const char* name, int64_t value, Unit unit) {
+        s->addRuntimeStat(name, RuntimeCounter(value, unit));
+      };
+      add("veraFetchSelected", budget.selected, Unit::kNone);
+      add("veraFetchLimit", budget.limit, Unit::kBytes);
+      add("veraFetchPeak", budget.peak, Unit::kBytes);
+      add("veraFetchQueuedPeak", budget.peakQueued, Unit::kBytes);
+      add("veraFetchBundlePeak", budget.peakBundles, Unit::kNone);
+      add("veraFetchByteParks", budget.byteWait.parks, Unit::kNone);
+      add("veraFetchByteWait", budget.byteWait.nanos, Unit::kNanos);
+      add("veraFetchCountParks", budget.countWait.parks, Unit::kNone);
+      add("veraFetchCountWait", budget.countWait.nanos, Unit::kNanos);
+    }
     if (atEnd_ && !noMoreSplits_) {
       // Task records the final split before signaling the client. Drain the
       // remaining bookkeeping splits before reporting completion.

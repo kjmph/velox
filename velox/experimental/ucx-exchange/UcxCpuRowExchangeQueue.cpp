@@ -93,6 +93,9 @@ void UcxCpuRowExchangeQueue::enqueueLocked(
     emptyWaitSince_ = 0;
   }
   queue_.push_back(std::move(data));
+  if (queue_.size() > fetchBudget.peakBundles) {
+    fetchBudget.peakBundles = queue_.size();
+  }
 
   while (!promises_.empty()) {
     VELOX_CHECK_LE(promises_.size(), numberOfConsumers_);
@@ -144,6 +147,9 @@ bool UcxCpuRowExchangeQueue::registerBackpressuredSourceLocked(
   const bool inserted =
       backpressuredSources_.emplace(source, std::move(resume)).second;
   VELOX_CHECK(inserted, "Source registered for backpressure more than once");
+  if (!cpuRowFetchWindow().from.empty()) {
+    fetchBudget.countWait.park(CpuRowSlotTrace::now());
+  }
   return true;
 }
 
@@ -155,6 +161,9 @@ UcxCpuRowExchangeQueue::takeFetchWakesLocked() {
       result.push_back(std::move(entry.second));
     }
     fetchWaiters.clear();
+    if (fetchBudget.byteWait.since) {
+      fetchBudget.byteWait.wake(CpuRowSlotTrace::now());
+    }
   }
   return result;
 }
@@ -171,6 +180,9 @@ UcxCpuRowExchangeQueue::takeBackpressuredSourcesLocked(int32_t lowWaterMark) {
     callbacks.push_back(std::move(entry.second));
   }
   backpressuredSources_.clear();
+  if (fetchBudget.countWait.since) {
+    fetchBudget.countWait.wake(CpuRowSlotTrace::now());
+  }
   return callbacks;
 }
 

@@ -35,7 +35,7 @@ void UcxCpuRowExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
       sourceToStart =
           UcxCpuRowExchangeSource::create(taskId_, remoteTaskId, queue_);
       sources_.push_back(sourceToStart);
-      queue_->addSourceLocked();
+      queue_->addSourceLocked(sourceToStart->producerTaskId(), taskId_);
       sourceToStart->setRegistered();
     }
   }

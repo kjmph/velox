@@ -1027,7 +1027,7 @@ bool UcxCpuRowExchangeSource::reserveFetch() {
   }
   std::lock_guard<std::mutex> l(queue_->mutex());
   if (fetchReservations_.acquire(nextMetadataSequence_, queue_->fetchBudget)) {
-    queue_->fetchWaiters.erase(this);
+    queue_->eraseFetchWaiterLocked(this);
     return true;
   }
   auto weak = weak_from_this();
@@ -1041,6 +1041,9 @@ bool UcxCpuRowExchangeSource::reserveFetch() {
               })
           .second) {
     ++budgetParks_;
+    if (!cpuRowFetchWindow().from.empty()) {
+      queue_->fetchBudget.byteWait.park(CpuRowSlotTrace::now());
+    }
   }
   return false;
 }
@@ -1052,7 +1055,7 @@ void UcxCpuRowExchangeSource::releaseFetch() {
   std::vector<std::function<void()>> wakes;
   {
     std::lock_guard<std::mutex> l(queue_->mutex());
-    queue_->fetchWaiters.erase(this);
+    queue_->eraseFetchWaiterLocked(this);
     if (fetchReservations_.count) {
       fetchReservations_.releaseAll(queue_->fetchBudget);
       wakes = queue_->takeFetchWakesLocked();

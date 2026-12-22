@@ -40,6 +40,7 @@ namespace facebook::velox::ucx_exchange {
 
 struct CpuDispatchProbe;
 class CpuGetArena;
+class CpuRxArena;
 
 struct HostPort {
   std::string hostname;
@@ -194,6 +195,9 @@ class Communicator {
   std::shared_ptr<CpuGetArena> cpuGetArena(size_t lane) const {
     return lanes_.at(lane).arena;
   }
+  const std::shared_ptr<CpuRxArena>& cpuRxArena(size_t lane) const {
+    return lanes_.at(lane).rxArena;
+  }
   bool progressReady() const {
     return lifecycle_.published() && lifecycle_.running();
   }
@@ -264,6 +268,7 @@ class Communicator {
     size_t index{0};
     std::shared_ptr<ucxx::Context> context;
     std::shared_ptr<CpuGetArena> arena;
+    std::shared_ptr<CpuRxArena> rxArena;
     std::shared_ptr<ucxx::Worker> worker;
     std::shared_ptr<ucxx::Listener> listener;
   };

@@ -29,6 +29,7 @@
 #include "velox/common/EnumDefine.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/CpuGetArena.h"
+#include "velox/experimental/ucx-exchange/CpuRxArena.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
 
 using namespace facebook::velox::exec;
@@ -1323,7 +1324,15 @@ void UcxCpuRowExchangeSource::startDataReceive(
   // memcpy. PrestoSerializer's stream walks the chain natively.
   ptr->frameBufs.reserve(numFrames);
   std::shared_ptr<CpuDirectPool::Page> page;
-  if (cpuReceiveArena(remoteMode_)) {
+  // Same-host streams keep remoteMode_ == Off. Select by the receiving
+  // lane, not the wire mode, so tags and direct GETs use the same pool.
+  if (const auto& rx = communicator_->cpuRxArena(endpointRef_->progressLane)) {
+    using Path = CpuRxArena::Path;
+    const auto path = cpuReadsRemote(remoteMode_)   ? Path::Get
+        : port_ == communicator_->getListenerPort() ? Path::Self
+                                                    : Path::Peer;
+    page = rx->acquire(totalFrameBytes, path);
+  } else if (cpuReceiveArena(remoteMode_)) {
     auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
     page = arena->receive->pool()->reserve(totalFrameBytes);
     if (!page) {

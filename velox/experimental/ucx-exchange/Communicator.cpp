@@ -43,6 +43,7 @@
 #include "velox/experimental/ucx-exchange/CpuDispatchProbe.h"
 #include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/CpuRowFetch.h"
+#include "velox/experimental/ucx-exchange/CpuRxArena.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowAcceptor.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -408,8 +409,13 @@ void Communicator::runImpl() {
 
   const bool blockingMode = UcxConfigView::ucxxBlockingPolling();
   bool mapped = false;
+  const char* rxTest = nullptr;
 #ifndef VELOX_ENABLE_CUDF
   mapped = cpuGetMode() != CpuGetMode::Off;
+  rxTest = std::getenv("VELOX_UCX_CPU_RX_ARENA");
+  VELOX_CHECK(
+      !rxTest || cpuGetMode() == CpuGetMode::Direct,
+      "RX arena experiment requires CPU direct GET");
   if (mapped) {
     VELOX_CHECK(
         progressLayout_.enabled() && progressLayout_.size() == 4 &&
@@ -426,6 +432,19 @@ void Communicator::runImpl() {
   const auto receive = mapped && cpuReceiveArena(cpuGetMode())
       ? std::make_shared<CpuDirectPool>(CpuPutGrant::kReceiveBytes)
       : nullptr;
+  const auto rxPool =
+      cpuRxEnabled(rxTest) ? std::make_shared<CpuDirectPool>() : nullptr;
+  if (rxPool) {
+    // Fault in private writable pages here, before mapping and worker startup.
+    std::memset(rxPool->data(), 0xa5, rxPool->size());
+  }
+  // Unlike the sender, the receiver must still accept in-flight frames
+  // during drainRequestsForShutdown(). Stop only after progress has joined.
+  auto stopRx = folly::makeGuard([&] {
+    if (rxPool) {
+      rxPool->stop();
+    }
+  });
   auto stopAdmissions = folly::makeGuard([&] {
     if (direct) {
       direct->stop();
@@ -449,6 +468,9 @@ void Communicator::runImpl() {
       lane.context = ucxx::contextBuilder(features).build();
       if (mapped) {
         lane.arena = std::make_shared<CpuGetArena>(lane.context, direct);
+        if (rxPool) {
+          lane.rxArena = std::make_shared<CpuRxArena>(lane.context, rxPool);
+        }
         if (receive) {
           lane.arena->receive =
               std::make_shared<CpuGetArena>(lane.context, receive, true);
@@ -698,7 +720,16 @@ void Communicator::runImpl() {
         uint64_t pub = 0, rel = 0, rx = 0, bytes = 0, errors = 0, live = 0;
         uint64_t directBytes = 0, stagedBytes = 0, reads = 0, streams = 0;
         uint64_t writes = 0, flushes = 0, grants = 0, done = 0, targets = 0;
+        uint64_t maps = 0, peerBytes = 0, selfBytes = 0, getBytes = 0,
+                 misses = 0;
         for (size_t i = 0; i < progressLayout_.size(); ++i) {
+          if (const auto& dest = lanes_[i].rxArena) {
+            ++maps;
+            peerBytes += dest->peerBytes.load(std::memory_order_relaxed);
+            selfBytes += dest->selfBytes.load(std::memory_order_relaxed);
+            getBytes += dest->getBytes.load(std::memory_order_relaxed);
+            misses += dest->misses.load(std::memory_order_relaxed);
+          }
           auto& arena = *lanes_[i].arena;
           pub += arena.published.load();
           rel += arena.retired.load();
@@ -717,6 +748,13 @@ void Communicator::runImpl() {
             done += arena.done.load();
             targets += arena.receive->slots.active();
           }
+        }
+        if (rxTest) {
+          const auto s = rxPool ? rxPool->stats() : CpuDirectPool::Stats{};
+          LOG(INFO) << "VERA_RX_ARENA_V1 " << ::getpid() << " " << remoteSeq + 1
+                    << " " << maps << " " << (rxPool ? rxPool->size() : 0)
+                    << " " << s.used << " " << s.peak << " " << peerBytes << " "
+                    << selfBytes << " " << getBytes << " " << misses;
         }
         if (receive) {
           const auto s = receive->stats();

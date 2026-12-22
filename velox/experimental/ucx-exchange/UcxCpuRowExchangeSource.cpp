@@ -30,6 +30,7 @@
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/CpuRxArena.h"
+#include "velox/experimental/ucx-exchange/CpuSelfHandoff.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
 
 using namespace facebook::velox::exec;
@@ -371,6 +372,10 @@ void UcxCpuRowExchangeSource::cleanUp() {
   cleanupStarted_ = true;
   closed_.store(true, std::memory_order_release);
   releaseFetch();
+  if (selfStream_) {
+    communicator_->cpuSelfHandoff()->close(partitionKey_, selfStream_);
+    selfStream_.reset();
+  }
 
   if (communicator_) {
     // UCP cancellation is supported for tag receives, not tag sends. Retain
@@ -585,6 +590,10 @@ void UcxCpuRowExchangeSource::setEndpoint(
 void UcxCpuRowExchangeSource::sendHandshake() {
   const auto& layout = communicator_->progressLayout();
   const auto target = layout.route(host_, port_);
+  if (communicator_->cpuSelfHandoff() && !target.crossHost &&
+      port_ == communicator_->getListenerPort()) {
+    selfStream_ = communicator_->cpuSelfHandoff()->open(partitionKey_);
+  }
   std::string workerAddress =
       communicator_->getWorkerAddress(!target.crossHost);
   VELOX_CHECK_LE(
@@ -1318,6 +1327,36 @@ void UcxCpuRowExchangeSource::startDataReceive(
       totalFrameBytes,
       ptr->metadata.dataSizeBytes,
       "CPU row metadata frame bytes do not match total data size");
+
+  if (remoteMode_ == CpuGetMode::Off && !ptr->metadata.remainingBytes.empty()) {
+    const auto sequence = ptr->sequenceNumber;
+    const auto& marker = ptr->metadata.remainingBytes;
+    try {
+      if (!selfStream_ || marker.size() != 2 ||
+          marker[0] != CpuSelfStream::kMarker || marker[1] != sequence) {
+        throw std::logic_error("Unexpected CPU self descriptor");
+      }
+      if (ptr->metadataNs) {
+        ptr->postNs = CpuRowBundleObservation::now();
+      }
+      ptr->frameBufs = selfStream_->take(sequence, ptr->metadata.frameSizes);
+      if (ptr->metadataNs) {
+        ptr->lastFrameNs = CpuRowBundleObservation::now();
+      }
+      if (getState() != ReceiverState::DrainingAfterAbort) {
+        pullWindow_.framesPosted(sequence);
+      }
+    } catch (const std::exception& e) {
+      queue_->setError(fmt::format("CPU self handoff failed: {}", e.what()));
+      deliverEndMarker();
+      setState(ReceiverState::Done);
+      return;
+    }
+    // Use the normal credit settlement, FIFO, abort drain and IOBuf freeFn.
+    // No RX arena allocation, payload request or completion callback.
+    onData(sequence, UCS_OK, std::move(ptr));
+    return;
+  }
 
   // Allocate one buffer per frame. The receiver stitches them into an
   // IOBuf chain on the last completion; no coalesce, no extra

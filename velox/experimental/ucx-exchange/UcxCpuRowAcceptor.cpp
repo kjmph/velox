@@ -20,6 +20,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
+#include "velox/experimental/ucx-exchange/CpuSelfHandoff.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchangeServer.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -220,9 +221,19 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
       !sameHost ||
       dataEndpointMode == CpuRowDataEndpointMode::kSameHostWorkerAddress;
   const auto flow = cpuRowFetchWireMode(!sameHost);
-  if (progressMatches && dataPathMatches && parsedHandshake.fetchMode == flow) {
+  // Same host alone is not enough. Match the communicator instance, its
+  // packed UCP address and the receiver's exact local task/destination.
+  const auto& handoff = communicator->cpuSelfHandoff();
+  const bool self = handoff && sameHost &&
+      handshakePtr->workerId == communicator->getWorkerId();
+  auto stream = self && !serverWorkerAddress.empty() &&
+          parsedHandshake.sourceWorkerAddress == serverWorkerAddress
+      ? handoff->find(key)
+      : nullptr;
+  if (progressMatches && dataPathMatches && parsedHandshake.fetchMode == flow &&
+      (!self || stream)) {
     auto exchangeServer = UcxCpuRowExchangeServer::create(
-        communicator, dataEpRef, key, true, !sameHost);
+        communicator, dataEpRef, key, true, !sameHost, std::move(stream));
     exchangeServer->postDataEndpointAckReceive();
     exchangeServer->postAbortReceive();
     dataEpRef->addCommElem(exchangeServer);

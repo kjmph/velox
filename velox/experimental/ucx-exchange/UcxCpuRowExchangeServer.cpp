@@ -30,6 +30,7 @@
 #include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
 #include "velox/experimental/ucx-exchange/CpuRowPayloadCopy.h"
+#include "velox/experimental/ucx-exchange/CpuSelfHandoff.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 
@@ -165,9 +166,15 @@ std::shared_ptr<UcxCpuRowExchangeServer> UcxCpuRowExchangeServer::create(
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
     bool waitForDataEndpointAck,
-    bool remote) {
-  return std::shared_ptr<UcxCpuRowExchangeServer>(new UcxCpuRowExchangeServer(
-      communicator, endpointRef, key, waitForDataEndpointAck, remote));
+    bool remote,
+    std::shared_ptr<CpuSelfStream> selfStream) {
+  VELOX_CHECK(
+      !selfStream || (!remote && cpuRowFetchMode() == CpuRowFetchMode::Pull));
+  auto server =
+      std::shared_ptr<UcxCpuRowExchangeServer>(new UcxCpuRowExchangeServer(
+          communicator, endpointRef, key, waitForDataEndpointAck, remote));
+  server->selfStream_ = std::move(selfStream);
+  return server;
 }
 
 void UcxCpuRowExchangeServer::process() {
@@ -258,6 +265,7 @@ void UcxCpuRowExchangeServer::close() {
   pendingData_.reset();
   hasPendingData_ = false;
   outputQueue_.reset();
+  selfStream_.reset();
 
   if (communicator_) {
     // UCP request cancellation is defined for tag receives, not tag sends.
@@ -578,6 +586,9 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
         return;
       }
       sendData(std::move(data));
+      if (getState() == ServerState::Done) {
+        return;
+      }
       continue;
     }
 
@@ -658,6 +669,7 @@ void UcxCpuRowExchangeServer::sendData(
     chunks.push_back(std::move(firstChunk));
     const auto targetBytes = cpuRowBundleTargetBytes();
     while (combinedBytes < targetBytes &&
+           (!selfStream_ || chunks.size() < CpuSelfStream::kMaxPages) &&
            (!cpuDirectPages(remoteMode_) ||
             chunks.size() < CpuGetTicket::kMaxRanges)) {
       VELOX_CHECK_NOT_NULL(
@@ -679,7 +691,34 @@ void UcxCpuRowExchangeServer::sendData(
     return;
   }
   std::vector<int64_t> offsets;
-  if (remoteMode_ != CpuGetMode::Off) {
+  UcxCpuRowMetadataMsg metadataMsg;
+  bool handedOff = false;
+  if (selfStream_) {
+    // Do not coalesce small pages or move out of a shared broadcast chunk.
+    // The inbox owns the leases before the metadata can become visible.
+    std::vector<CpuSelfStream::Slice> pages;
+    pages.reserve(chunks.size());
+    for (const auto& chunk : chunks) {
+      VELOX_CHECK_NOT_NULL(chunk->directPage);
+      VELOX_CHECK_EQ(
+          chunk->data->length(), static_cast<size_t>(chunk->numBytes));
+      VELOX_CHECK(chunk->data->data() == chunk->directPage->data());
+      pages.push_back({chunk->directPage, chunk->numBytes});
+    }
+    const auto result = selfStream_->publish(sequenceNumber_, std::move(pages));
+    if (result == CpuSelfStream::Result::Closed) {
+      setState(ServerState::Done);
+      return;
+    }
+    if (result == CpuSelfStream::Result::Published) {
+      handedOff = true;
+      metadataMsg.frameSizes.reserve(chunks.size());
+      for (const auto& chunk : chunks) {
+        metadataMsg.frameSizes.push_back(chunk->numBytes);
+      }
+      chunks.clear();
+    }
+  } else if (remoteMode_ != CpuGetMode::Off) {
     auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
     VELOX_CHECK_NOT_NULL(arena);
     auto ticket = arena->slots.reserve(sequenceNumber_, combinedBytes);
@@ -788,17 +827,19 @@ void UcxCpuRowExchangeServer::sendData(
     flushPending();
     chunks.clear();
   }
-  const size_t numFrames = multiState->frames.size();
-  VELOX_CHECK_GT(numFrames, 0, "sendData requires a non-empty data bundle");
-
-  // Build metadata reflecting the packed frame layout.
-  UcxCpuRowMetadataMsg metadataMsg;
+  // For self, lengths already describe the original, uncoalesced pages.
   metadataMsg.dataSizeBytes = combinedBytes;
-  metadataMsg.frameSizes.reserve(numFrames);
-  for (const auto& f : multiState->frames) {
-    metadataMsg.frameSizes.push_back(static_cast<WireDataSizeType>(f.len));
+  if (!handedOff) {
+    metadataMsg.frameSizes.reserve(multiState->frames.size());
+    for (const auto& f : multiState->frames) {
+      metadataMsg.frameSizes.push_back(static_cast<WireDataSizeType>(f.len));
+    }
   }
-  if (remoteMode_ == CpuGetMode::Put) {
+  const size_t numFrames = metadataMsg.frameSizes.size();
+  VELOX_CHECK_GT(numFrames, 0, "sendData requires a non-empty data bundle");
+  if (handedOff) {
+    metadataMsg.remainingBytes = {CpuSelfStream::kMarker, sequenceNumber};
+  } else if (remoteMode_ == CpuGetMode::Put) {
     metadataMsg.remainingBytes = CpuPutOffer::encode(multiState->ticket);
     multiState->grant = std::make_unique<CpuPutGrant>();
     auto weak = weak_from_this();
@@ -922,14 +963,22 @@ void UcxCpuRowExchangeServer::sendData(
   setState(ServerState::WaitingForSendComplete);
   uint64_t dataTagBase = getDataTag(partitionKeyHash_, sequenceNumber);
 
-  multiState->completion =
-      std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
+  if (!handedOff) {
+    multiState->completion =
+        std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
+  }
   ++inFlightSends_;
   if (slotTrace_.on) {
     multiState->trace[4] = CpuRowSlotTrace::now();
     peakSends_ = std::max(peakSends_, inFlightSends_);
   }
 
+  if (handedOff) {
+    // Publication completed synchronously. Keep the metadata send request
+    // alive as usual. A successor still requires the receiver's next FETCH.
+    sendComplete(UCS_OK, std::move(multiState));
+    return;
+  }
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
   for (size_t frameIdx = 0;
        !cpuPublishesReady(remoteMode_) && frameIdx < numFrames;

@@ -37,6 +37,7 @@
 namespace facebook::velox::ucx_exchange {
 
 class CpuGetRemote;
+class CpuSelfStream;
 
 class UcxCpuRowExchangeSource
     : public CommElement,
@@ -236,6 +237,7 @@ class UcxCpuRowExchangeSource
   bool handshakeAccepted_{false};
   int remoteProgressLane_{-1};
   CpuGetMode remoteMode_{CpuGetMode::Off};
+  std::shared_ptr<CpuSelfStream> selfStream_;
   std::shared_ptr<CpuGetRemote> remoteKey_;
   std::vector<std::shared_ptr<ucxx::Request>> remoteRequests_;
   bool abortSent_{false};

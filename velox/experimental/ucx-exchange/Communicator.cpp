@@ -44,6 +44,7 @@
 #include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/CpuRowFetch.h"
 #include "velox/experimental/ucx-exchange/CpuRxArena.h"
+#include "velox/experimental/ucx-exchange/CpuSelfHandoff.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowAcceptor.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -410,8 +411,10 @@ void Communicator::runImpl() {
   const bool blockingMode = UcxConfigView::ucxxBlockingPolling();
   bool mapped = false;
   const char* rxTest = nullptr;
+  const char* selfTest = nullptr;
 #ifndef VELOX_ENABLE_CUDF
   mapped = cpuGetMode() != CpuGetMode::Off;
+  selfTest = std::getenv("VELOX_UCX_CPU_SELF_HANDOFF");
   rxTest = std::getenv("VELOX_UCX_CPU_RX_ARENA");
   VELOX_CHECK(
       !rxTest || cpuGetMode() == CpuGetMode::Direct,
@@ -434,6 +437,13 @@ void Communicator::runImpl() {
       : nullptr;
   const auto rxPool =
       cpuRxEnabled(rxTest) ? std::make_shared<CpuDirectPool>() : nullptr;
+  if (selfTest) {
+    VELOX_CHECK(
+        direct && rxPool, "CPU self handoff requires direct GET with RX arena");
+    if (cpuRxEnabled(selfTest, "VELOX_UCX_CPU_SELF_HANDOFF")) {
+      selfHandoff_ = std::make_shared<CpuSelfHandoff>(direct->size() / 4);
+    }
+  }
   if (rxPool) {
     // Fault in private writable pages here, before mapping and worker startup.
     std::memset(rxPool->data(), 0xa5, rxPool->size());
@@ -748,6 +758,16 @@ void Communicator::runImpl() {
             done += arena.done.load();
             targets += arena.receive->slots.active();
           }
+        }
+        if (selfTest) {
+          const auto* b = selfHandoff_ ? selfHandoff_->budget.get() : nullptr;
+          LOG(INFO) << "VERA_SELF_HANDOFF_V1 " << ::getpid() << " "
+                    << remoteSeq + 1 << " " << (b ? b->limit : 0) << " "
+                    << (b ? b->used.load() : 0) << " "
+                    << (b ? b->peak.load() : 0) << " "
+                    << (b ? b->published.load() : 0) << " "
+                    << (b ? b->received.load() : 0) << " "
+                    << (b ? b->fallback.load() : 0);
         }
         if (rxTest) {
           const auto s = rxPool ? rxPool->stats() : CpuDirectPool::Stats{};

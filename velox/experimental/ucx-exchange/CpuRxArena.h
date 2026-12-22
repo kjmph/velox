@@ -21,7 +21,9 @@
 
 namespace facebook::velox::ucx_exchange {
 
-inline bool cpuRxEnabled(const char* raw) {
+inline bool cpuRxEnabled(
+    const char* raw,
+    const char* name = "VELOX_UCX_CPU_RX_ARENA") {
   if (!raw) {
     return false;
   }
@@ -30,7 +32,7 @@ inline bool cpuRxEnabled(const char* raw) {
   const auto first = s.find_first_not_of(ws);
   if (first == s.npos || first != s.find_last_not_of(ws) ||
       (s[first] != '0' && s[first] != '1')) {
-    throw std::invalid_argument("Expected VELOX_UCX_CPU_RX_ARENA 0 or 1");
+    throw std::invalid_argument(std::string("Expected ") + name + " 0 or 1");
   }
   return s[first] == '1';
 }

@@ -36,6 +36,7 @@
 namespace facebook::velox::ucx_exchange {
 
 class CpuGetRemote;
+class CpuSelfStream;
 
 class UcxCpuRowExchangeServer
     : public CommElement,
@@ -65,7 +66,8 @@ class UcxCpuRowExchangeServer
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
       bool waitForDataEndpointAck = false,
-      bool remote = false);
+      bool remote = false,
+      std::shared_ptr<CpuSelfStream> selfStream = nullptr);
 
   void process() override;
 
@@ -186,6 +188,7 @@ class UcxCpuRowExchangeServer
   bool dataEndpointAckReceived_{false};
   CpuRowFetchGate fetchGate_;
   const CpuGetMode remoteMode_;
+  std::shared_ptr<CpuSelfStream> selfStream_;
   std::vector<std::shared_ptr<ucxx::Request>> releases_;
   int64_t readySinceNs_{0}, grantWaitNs_{0};
   std::shared_ptr<ucxx::Request> fetchReceive_;

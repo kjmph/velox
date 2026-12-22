@@ -41,6 +41,7 @@ namespace facebook::velox::ucx_exchange {
 struct CpuDispatchProbe;
 class CpuGetArena;
 class CpuRxArena;
+class CpuSelfHandoff;
 
 struct HostPort {
   std::string hostname;
@@ -198,6 +199,9 @@ class Communicator {
   const std::shared_ptr<CpuRxArena>& cpuRxArena(size_t lane) const {
     return lanes_.at(lane).rxArena;
   }
+  const std::shared_ptr<CpuSelfHandoff>& cpuSelfHandoff() const {
+    return selfHandoff_;
+  }
   bool progressReady() const {
     return lifecycle_.published() && lifecycle_.running();
   }
@@ -273,6 +277,7 @@ class Communicator {
     std::shared_ptr<ucxx::Listener> listener;
   };
   CpuProgressLayout progressLayout_;
+  std::shared_ptr<CpuSelfHandoff> selfHandoff_;
   CpuFramePool framePool_;
   CpuProgressLifecycle lifecycle_;
   // Fixed storage: listener and thread callbacks retain addresses of lanes.

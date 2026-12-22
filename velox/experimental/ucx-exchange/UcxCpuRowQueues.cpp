@@ -107,14 +107,15 @@ UcxCpuRowDestinationQueue::Data UcxCpuRowDestinationQueue::getData(
   return {std::move(data), {}, true};
 }
 
-std::shared_ptr<UcxCpuRowPayload>
-UcxCpuRowDestinationQueue::tryDequeueLocked() {
+std::shared_ptr<UcxCpuRowPayload> UcxCpuRowDestinationQueue::tryDequeueLocked(
+    std::optional<int64_t> maxBytes) {
   if (queue_.empty()) {
     return nullptr;
   }
   // The end-of-stream null marker must go through the regular getData
   // path; bundling shouldn't swallow it. Leave it at the head.
-  if (queue_.front() == nullptr) {
+  if (queue_.front() == nullptr ||
+      (maxBytes && queue_.front()->numBytes > *maxBytes)) {
     return nullptr;
   }
   auto data = std::move(queue_.front());
@@ -440,11 +441,19 @@ void UcxCpuRowOutputQueue::getData(
 }
 
 std::shared_ptr<UcxCpuRowPayload> UcxCpuRowOutputQueue::tryGetData(
-    int destination) {
+    int destination,
+    std::optional<int64_t> latePageLimit) {
   std::shared_ptr<UcxCpuRowPayload> data;
   std::vector<ContinuePromise> promises;
   {
-    std::lock_guard<std::mutex> l(mutex_);
+    std::unique_lock<std::mutex> l(mutex_, std::defer_lock);
+    if (latePageLimit) {
+      if (!l.try_lock()) {
+        return nullptr;
+      }
+    } else {
+      l.lock();
+    }
     if (destination < 0 || static_cast<size_t>(destination) >= queues_.size()) {
       return nullptr;
     }
@@ -452,7 +461,7 @@ std::shared_ptr<UcxCpuRowPayload> UcxCpuRowOutputQueue::tryGetData(
     if (!queue) {
       return nullptr;
     }
-    data = queue->tryDequeueLocked();
+    data = queue->tryDequeueLocked(latePageLimit);
     if (data) {
       updateStatsWithFreedLocked(data->numBytes, 1L, promises);
     }

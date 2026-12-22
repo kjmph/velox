@@ -1057,6 +1057,38 @@ TEST_F(
   queue->terminate();
 }
 
+TEST_F(UcxCpuRowOutputQueueTest, latePagePreservesFifoCreditAndEndMarker) {
+  auto task = makeTask("late-page");
+  auto queue = std::make_shared<UcxCpuRowOutputQueue>(
+      task, 1, 1, core::PartitionedOutputNode::Kind::kPartitioned);
+  constexpr int64_t kHigh = 1LL << 30;
+  EXPECT_EQ(queue->tryGetData(0, kHigh), nullptr);
+  auto first = makePayload("large", kHigh);
+  const auto* expected = first.get();
+  queue->enqueue(0, std::move(first), 1);
+  queue->enqueue(0, makePayload("x"), 1);
+  ContinueFuture blocked;
+  ASSERT_TRUE(queue->checkBlocked(&blocked));
+  EXPECT_EQ(queue->tryGetData(0, kHigh - 1), nullptr);
+  EXPECT_EQ(queue->stats().bufferedBytes, kHigh + 1);
+  EXPECT_FALSE(blocked.isReady());
+  auto late = queue->tryGetData(0, kHigh);
+  ASSERT_EQ(late.get(), expected);
+  EXPECT_TRUE(blocked.isReady());
+  EXPECT_EQ(queue->stats().bufferedBytes, 1);
+  queue->noMoreData();
+  auto next = queue->tryGetData(0);
+  ASSERT_NE(next, nullptr);
+  EXPECT_EQ(next->numBytes, 1);
+  EXPECT_EQ(queue->tryGetData(0, kHigh), nullptr);
+  int ends = 0;
+  queue->getData(0, [&](auto data, auto) { ends += !data; });
+  EXPECT_EQ(ends, 1);
+  EXPECT_EQ(queue->stats().bufferedPages, 0);
+  task->requestAbort().wait();
+  queue->terminate();
+}
+
 TEST_F(UcxCpuRowOutputQueueTest, directHandoffAccountsUntilCallbackReturns) {
   auto task = makeTask("direct-handoff-accounting");
   auto queue = std::make_shared<UcxCpuRowOutputQueue>(

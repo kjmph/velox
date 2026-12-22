@@ -698,12 +698,28 @@ void UcxCpuRowExchangeServer::sendData(
     // The inbox owns the leases before the metadata can become visible.
     std::vector<CpuSelfStream::Slice> pages;
     pages.reserve(chunks.size());
-    for (const auto& chunk : chunks) {
+    auto appendPage = [&](const auto& chunk) {
       VELOX_CHECK_NOT_NULL(chunk->directPage);
       VELOX_CHECK_EQ(
           chunk->data->length(), static_cast<size_t>(chunk->numBytes));
       VELOX_CHECK(chunk->data->data() == chunk->directPage->data());
       pages.push_back({chunk->directPage, chunk->numBytes});
+    };
+    for (const auto& chunk : chunks) {
+      appendPage(chunk);
+    }
+    if (auto extra = selfStream_->tryLatePage(
+            pages.size(),
+            combinedBytes,
+            cpuRowBundleTargetBytes(),
+            CpuRowFetchBudget::kGrant,
+            [&](int64_t limit) {
+              return outputQueue_->tryGetData(partitionKey_.destination, limit);
+            })) {
+      appendPage(extra);
+      combinedBytes += extra->numBytes;
+      // Keep both representations in sync: publish can fall back to tags.
+      chunks.push_back(std::move(extra));
     }
     const auto result = selfStream_->publish(sequenceNumber_, std::move(pages));
     if (result == CpuSelfStream::Result::Closed) {

@@ -129,7 +129,8 @@ class UcxCpuRowDestinationQueue {
   /// queue is empty OR the next entry is the end-of-stream marker
   /// (caller must consume the marker via the regular getData path).
   /// Caller must hold the parent UcxCpuRowOutputQueue's mutex.
-  std::shared_ptr<UcxCpuRowPayload> tryDequeueLocked();
+  std::shared_ptr<UcxCpuRowPayload> tryDequeueLocked(
+      std::optional<int64_t> maxBytes = std::nullopt);
 
   /// Returns and clears the pending notify callback (if any), packaged
   /// alongside the data that should be passed to it.
@@ -213,7 +214,11 @@ class UcxCpuRowOutputQueue
   /// the server drains additional chunks via tryGetData() until either
   /// the bundle target is hit or the queue is empty. Does NOT register
   /// a notify callback when the queue is empty.
-  std::shared_ptr<UcxCpuRowPayload> tryGetData(int destination);
+  /// A late-page limit also makes mutex acquisition opportunistic. Leave
+  /// the FIFO untouched if contended or if the head exceeds the limit.
+  std::shared_ptr<UcxCpuRowPayload> tryGetData(
+      int destination,
+      std::optional<int64_t> latePageLimit = std::nullopt);
 
   /// Indicates that one driver finished producing. The queue closes
   /// once all drivers report and all queued data has drained.

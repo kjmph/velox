@@ -103,6 +103,55 @@ void ownership() {
   check(storage.expired() && dir.budget->used == 0);
 }
 
+void latePage() {
+  struct Payload {
+    int64_t numBytes;
+    std::shared_ptr<CpuDirectPool::Page> page;
+  };
+  auto pool = std::make_shared<CpuDirectPool>(2 * kUnit);
+  auto first = pool->reserve(5);
+  auto ready = std::make_shared<Payload>(Payload{9, pool->reserve(9)});
+  ready->page->data()[8] = 42;
+  int calls = 0;
+  auto pop = [&](int64_t room) -> std::shared_ptr<Payload> {
+    ++calls;
+    if (!ready || ready->numBytes > room) {
+      return nullptr;
+    }
+    return std::exchange(ready, nullptr);
+  };
+  CpuSelfHandoff off(2 * kUnit);
+  check(!off.open(kKey)->tryLatePage(1, 5, 8, 14, pop));
+  CpuSelfHandoff dir(2 * kUnit, true);
+  auto stream = dir.open(kKey);
+  check(!stream->tryLatePage(CpuSelfStream::kMaxPages, 5, 8, 14, pop));
+  check(!stream->tryLatePage(1, 8, 8, 14, pop));
+  check(!stream->tryLatePage(1, 5, 8, 5, pop));
+  check(calls == 0);
+  check(!stream->tryLatePage(1, 5, 8, 13, pop));
+  check(ready && calls == 1);
+  auto extra = stream->tryLatePage(1, 5, 8, 14, pop);
+  check(extra && !ready && calls == 2);
+  check(
+      stream->publish(0, {{first, 5}, {extra->page, extra->numBytes}}) ==
+      Result::Published);
+  check(!stream->tryLatePage(1, 5, 8, 14, pop));
+  check(
+      calls == 3 && dir.budget->lateChecks == 3 && dir.budget->lateHits == 1 &&
+      dir.budget->lateBytes == 9);
+  auto views = stream->take(0, {5, 9});
+  check(views[1].get() == extra->page->data());
+  check(
+      stream->publish(1, {{first, 5}, {extra->page, extra->numBytes}}) ==
+      Result::Fallback);
+  dir.close(kKey, stream);
+  first.reset();
+  extra.reset();
+  check(views[1].get()[8] == 42 && dir.budget->used == 2 * kUnit);
+  views.clear();
+  check(!dir.budget->used && !pool->stats().used);
+}
+
 void flow() {
   auto pool = std::make_shared<CpuDirectPool>(8 * kUnit);
   CpuSelfHandoff dir(4 * kUnit);
@@ -185,10 +234,32 @@ void pressure() {
 // Persistent threads so the test stresses interleavings, not thread startup.
 // Alternate publish-vs-close and take-vs-close. No reused page may be
 // returned until the final reader, including a reader racing close, lets go.
-void race(uint32_t rounds) {
-  auto pool = std::make_shared<CpuDirectPool>(kUnit);
-  CpuSelfHandoff dir(kUnit);
+void race(uint32_t rounds, bool late) {
+  const auto capacity = (late ? 2 : 1) * kUnit;
+  auto pool = std::make_shared<CpuDirectPool>(capacity);
+  CpuSelfHandoff dir(capacity, late);
   std::shared_ptr<CpuSelfStream> stream;
+  const std::vector<int64_t> lengths(late ? 2 : 1, 1);
+  auto publish = [&](uint32_t i) {
+    struct Payload {
+      int64_t numBytes{1};
+      std::shared_ptr<CpuDirectPool::Page> page;
+    };
+    std::vector<CpuSelfStream::Slice> slices{{pool->reserve(1), 1}};
+    slices[0].page->data()[0] = static_cast<uint8_t>(i);
+    auto extra = stream->tryLatePage(1, 1, 2, 2, [&](int64_t room) {
+      check(late && room == 1);
+      auto payload = std::make_shared<Payload>();
+      payload->page = pool->reserve(1);
+      return payload;
+    });
+    if (extra) {
+      extra->page->data()[0] = static_cast<uint8_t>(i + 1);
+      slices.push_back({extra->page, 1});
+    }
+    check(slices.size() == lengths.size());
+    return stream->publish(0, std::move(slices));
+  };
   std::atomic<uint32_t> start{0}, finished{0};
   std::thread peer([&] {
     for (uint32_t i = 1; i <= rounds; ++i) {
@@ -196,14 +267,15 @@ void race(uint32_t rounds) {
         std::this_thread::yield();
       }
       if (i % 2) {
-        auto page = pool->reserve(1);
-        auto result = stream->publish(0, {{page, 1}});
+        auto result = publish(i);
         check(result == Result::Published || result == Result::Closed);
       } else {
         try {
-          auto views = stream->take(0, {1});
+          auto views = stream->take(0, lengths);
           check(!pool->reserve(1));
-          check(views[0].get()[0] == static_cast<uint8_t>(i));
+          for (size_t j = 0; j < views.size(); ++j) {
+            check(views[j].get()[0] == static_cast<uint8_t>(i + j));
+          }
         } catch (const std::logic_error&) {
           // Close won; there must be no parked pages after both return.
         }
@@ -214,9 +286,7 @@ void race(uint32_t rounds) {
   for (uint32_t i = 1; i <= rounds; ++i) {
     stream = dir.open(kKey);
     if (i % 2 == 0) {
-      auto page = pool->reserve(1);
-      page->data()[0] = static_cast<uint8_t>(i);
-      check(stream->publish(0, {{page, 1}}) == Result::Published);
+      check(publish(i) == Result::Published);
     }
     start.store(i, std::memory_order_release);
     if (i % 4 < 2) {
@@ -229,14 +299,17 @@ void race(uint32_t rounds) {
     check(!pool->stats().used && !dir.budget->used && !dir.find(kKey));
   }
   peer.join();
+  check(dir.budget->lateHits == (late ? rounds : 0));
 }
 } // namespace
 
 int main() {
   ownership();
+  latePage();
   flow();
   pressure();
-  race(100000);
+  race(100000, false);
+  race(100000, true);
   std::cout
-      << "PASS self handoff: ownership, 80000 contended offers, 40000 credits, 100000 shutdown races\n";
+      << "PASS self handoff: late page, ownership, 80000 contended offers, 40000 credits, 200000 shutdown races\n";
 }

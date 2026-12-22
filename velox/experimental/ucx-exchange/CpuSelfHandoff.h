@@ -30,13 +30,18 @@ namespace facebook::velox::ucx_exchange {
 // Bound producer memory retained by consumers, including allocator rounding.
 // Do not block a progress thread behind a driver that may itself need TX space.
 struct CpuSelfBudget {
-  explicit CpuSelfBudget(size_t limitBytes) : limit(limitBytes) {}
+  explicit CpuSelfBudget(size_t limitBytes, bool allowLate = false)
+      : limit(limitBytes), latePage(allowLate) {}
 
   const size_t limit;
+  const bool latePage;
   alignas(128) std::atomic<size_t> used{0};
   alignas(128) std::atomic<size_t> peak{0};
   std::atomic<uint64_t> published{0}, fallback{0};
   alignas(128) std::atomic<uint64_t> received{0};
+  // Same-host sends use lane zero. Keep diagnostics off the RX cache line.
+  alignas(128) std::atomic<uint64_t> lateChecks{0};
+  std::atomic<uint64_t> lateHits{0}, lateBytes{0};
 
   bool charge(size_t size) {
     auto n = used.load(std::memory_order_relaxed);
@@ -73,6 +78,28 @@ class CpuSelfStream {
       : budget_(std::move(budget)) {}
   CpuSelfStream(const CpuSelfStream&) = delete;
   CpuSelfStream& operator=(const CpuSelfStream&) = delete;
+
+  // At most one try, before publish. Like the ordinary drain, a whole
+  // page can cross the soft target, but never the FETCH grant.
+  template <typename Pop>
+  auto tryLatePage(
+      size_t pages,
+      int64_t bytes,
+      int64_t target,
+      int64_t grant,
+      Pop&& pop) const -> decltype(pop(grant)) {
+    if (!budget_->latePage || !pages || pages >= kMaxPages || bytes <= 0 ||
+        bytes >= target || bytes >= grant) {
+      return nullptr;
+    }
+    auto extra = pop(grant - bytes);
+    budget_->lateChecks.fetch_add(1, std::memory_order_relaxed);
+    if (extra) {
+      budget_->lateHits.fetch_add(1, std::memory_order_relaxed);
+      budget_->lateBytes.fetch_add(extra->numBytes, std::memory_order_relaxed);
+    }
+    return extra;
+  }
 
   Result publish(uint32_t sequence, std::vector<Slice> pages) {
     auto bundle = std::make_shared<Bundle>(budget_, sequence, std::move(pages));
@@ -173,8 +200,8 @@ class CpuSelfStream {
 // and cleanup, never per page. The receiver owns the stream until it drains.
 class CpuSelfHandoff {
  public:
-  explicit CpuSelfHandoff(size_t capacity)
-      : budget(std::make_shared<CpuSelfBudget>(capacity)) {}
+  explicit CpuSelfHandoff(size_t capacity, bool latePage = false)
+      : budget(std::make_shared<CpuSelfBudget>(capacity, latePage)) {}
 
   const std::shared_ptr<CpuSelfBudget> budget;
 

@@ -412,9 +412,11 @@ void Communicator::runImpl() {
   bool mapped = false;
   const char* rxTest = nullptr;
   const char* selfTest = nullptr;
+  const char* lateTest = nullptr;
 #ifndef VELOX_ENABLE_CUDF
   mapped = cpuGetMode() != CpuGetMode::Off;
   selfTest = std::getenv("VELOX_UCX_CPU_SELF_HANDOFF");
+  lateTest = std::getenv("VELOX_UCX_CPU_SELF_LATE_PAGE");
   rxTest = std::getenv("VELOX_UCX_CPU_RX_ARENA");
   VELOX_CHECK(
       !rxTest || cpuGetMode() == CpuGetMode::Direct,
@@ -437,13 +439,16 @@ void Communicator::runImpl() {
       : nullptr;
   const auto rxPool =
       cpuRxEnabled(rxTest) ? std::make_shared<CpuDirectPool>() : nullptr;
+  const bool latePage = cpuRxEnabled(lateTest, "VELOX_UCX_CPU_SELF_LATE_PAGE");
   if (selfTest) {
     VELOX_CHECK(
         direct && rxPool, "CPU self handoff requires direct GET with RX arena");
     if (cpuRxEnabled(selfTest, "VELOX_UCX_CPU_SELF_HANDOFF")) {
-      selfHandoff_ = std::make_shared<CpuSelfHandoff>(direct->size() / 4);
+      selfHandoff_ =
+          std::make_shared<CpuSelfHandoff>(direct->size() / 4, latePage);
     }
   }
+  VELOX_CHECK(!latePage || selfHandoff_, "Late page requires CPU self handoff");
   if (rxPool) {
     // Fault in private writable pages here, before mapping and worker startup.
     std::memset(rxPool->data(), 0xa5, rxPool->size());
@@ -768,6 +773,12 @@ void Communicator::runImpl() {
                     << (b ? b->published.load() : 0) << " "
                     << (b ? b->received.load() : 0) << " "
                     << (b ? b->fallback.load() : 0);
+          if (lateTest && b) {
+            LOG(INFO) << "VERA_SELF_LATE_V1 " << ::getpid() << " "
+                      << remoteSeq + 1 << " " << static_cast<int>(b->latePage)
+                      << " " << b->lateChecks.load() << " "
+                      << b->lateHits.load() << " " << b->lateBytes.load();
+          }
         }
         if (rxTest) {
           const auto s = rxPool ? rxPool->stats() : CpuDirectPool::Stats{};

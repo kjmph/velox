@@ -117,10 +117,12 @@ class UcxCpuRowExchangeQueue {
   std::vector<std::function<void()>> takeFetchWakesLocked();
 
   void addSourceLocked(
-      std::string_view producer = {},
-      std::string_view consumer = {}) {
+      std::string_view producer,
+      std::string_view consumer,
+      CpuRowWatermarks inherited) {
     VELOX_CHECK(!noMoreSources_, "addSource called after noMoreSources");
-    fetchBudget.bind(cpuRowFetchWindow(), producer, consumer, numSources_ == 0);
+    fetchBudget.bind(
+        cpuRowFetchWindow(), producer, consumer, numSources_ == 0, inherited);
     if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
       VELOX_CHECK_LT(
           static_cast<uint64_t>(numSources_),

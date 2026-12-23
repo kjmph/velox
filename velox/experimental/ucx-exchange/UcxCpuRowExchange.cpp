@@ -151,6 +151,8 @@ BlockingReason UcxCpuRowExchange::isBlocked(ContinueFuture* future) {
       };
       add("veraFetchSelected", budget.selected, Unit::kNone);
       add("veraFetchLimit", budget.limit, Unit::kBytes);
+      add("veraFetchCountHigh", budget.marks.high, Unit::kNone);
+      add("veraFetchCountLow", budget.marks.low, Unit::kNone);
       add("veraFetchPeak", budget.peak, Unit::kBytes);
       add("veraFetchQueuedPeak", budget.peakQueued, Unit::kBytes);
       add("veraFetchBundlePeak", budget.peakBundles, Unit::kNone);

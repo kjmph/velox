@@ -24,6 +24,7 @@ namespace {
 using namespace facebook::velox::ucx_exchange;
 constexpr auto kGrant = CpuRowFetchBudget::kGrant;
 constexpr auto kPull = CpuRowFetchMode::Pull;
+constexpr CpuRowWatermarks kInherited{111, 63};
 
 void check(bool ok) {
   if (!ok) {
@@ -51,6 +52,15 @@ void verifyPolicy() {
         "4:3:",
         "4:3:3",
         "4:3:4x",
+        "4:3:4:256",
+        "4:3:4:0:0",
+        "4:3:4:128:129",
+        "4:3:4:16385:1",
+        "4:3:4:4294967296:0",
+        "4:3:4:-1:0",
+        "4:3:4:1024:",
+        "4:3:4:1024:512:1",
+        "4:3:4:1024:512x",
         "-4:3:2",
         "4::2"}) {
     rejects([&] { CpuRowFetchWindow::parse(raw, kPull); });
@@ -60,12 +70,33 @@ void verifyPolicy() {
   check(wide.matches("q.4.0.5", "q.3.0.0"));
   check(!wide.matches("q.40.0", "q.3.0") && !wide.matches("q.4.1", "q.30.0"));
   CpuRowFetchBudget other;
-  other.bind(wide, "q.5.0", "q.3.1", true);
+  other.bind(wide, "q.5.0", "q.3.1", true, kInherited);
   check(!other.selected && other.limit == 32 * kGrant);
-  rejects([&] { other.bind(wide, "q.4.0", "q.3.1", false); });
+  rejects([&] { other.bind(wide, "q.4.0", "q.3.1", false, kInherited); });
   check(other.limit == 32 * kGrant);
-  other.bind(CpuRowFetchWindow::parse(nullptr, kPull), "q.4.0", "q.3.1", true);
+  other.bind(
+      CpuRowFetchWindow::parse(nullptr, kPull),
+      "q.4.0",
+      "q.3.1",
+      true,
+      kInherited);
   check(!other.selected && other.limit == 32 * kGrant);
+  other.bind(wide, "q.4.0", "q.3.1", true, kInherited);
+  check(other.selected && other.marks.high == 111 && other.marks.low == 63);
+  const auto count = CpuRowFetchWindow::parse(" 4:3:4:1024:512\t", kPull);
+  CpuRowFetchBudget probe, build;
+  for (int i = 0; i < 6; ++i) {
+    probe.bind(count, "q.4." + std::to_string(i), "q.3.1", !i, kInherited);
+    build.bind(count, "q.5." + std::to_string(i), "q.3.1", !i, kInherited);
+  }
+  check(
+      probe.marks.high == 1024 && probe.marks.low == 512 &&
+      probe.limit == 64 * kGrant);
+  check(
+      build.marks.high == 111 && build.marks.low == 63 &&
+      build.limit == 32 * kGrant);
+  rejects([&] { probe.bind(wide, "q.4.1", "q.3.1", false, kInherited); });
+  check(probe.marks.high == 1024 && probe.marks.low == 512);
   CpuRowFetchWait intervals;
   intervals.park(10);
   intervals.park(12);
@@ -79,7 +110,7 @@ void verifyPolicy() {
 void stress(const char* raw, uint64_t slots) {
   const auto window = CpuRowFetchWindow::parse(raw, kPull);
   CpuRowFetchBudget budget;
-  budget.bind(window, "q.4.0", "q.3.1", true);
+  budget.bind(window, "q.4.0", "q.3.1", true, kInherited);
   check(budget.selected && budget.limit == slots * kGrant);
   for (uint64_t n = 0; n < slots; ++n) {
     check(budget.acquire());
@@ -135,7 +166,8 @@ void stress(const char* raw, uint64_t slots) {
 int main() {
   verifyPolicy();
   stress("4:3:2", 32);
-  stress("4:3:4", 64);
-  std::cout << "PASS: edge isolation, both limits, wait accounting and "
-               "1,200,000 concurrent reservations\n";
+  stress("4:3:4:256:128", 64);
+  stress("4:3:4:1024:512", 64);
+  std::cout << "PASS: edge isolation, byte and count limits, wait accounting "
+               "and 1,800,000 concurrent reservations\n";
 }

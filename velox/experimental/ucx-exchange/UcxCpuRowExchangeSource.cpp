@@ -1146,7 +1146,8 @@ bool UcxCpuRowExchangeSource::pauseForBackpressureIfNeeded() {
   if (backpressureActive_.load(std::memory_order_acquire)) {
     return true;
   }
-  if (queue_->size() <= backpressureHighWaterMark()) {
+  const auto high = queue_->fetchBudget.marks.high;
+  if (queue_->size() <= high) {
     return false;
   }
 
@@ -1157,8 +1158,8 @@ bool UcxCpuRowExchangeSource::pauseForBackpressureIfNeeded() {
   }
 
   std::weak_ptr<UcxCpuRowExchangeSource> weak = weak_from_this();
-  const bool registered = queue_->registerBackpressuredSourceLocked(
-      this, backpressureHighWaterMark(), [weak]() {
+  const bool registered =
+      queue_->registerBackpressuredSourceLocked(this, high, [weak]() {
         if (auto source = weak.lock()) {
           source->resumeFromBackpressure();
         }

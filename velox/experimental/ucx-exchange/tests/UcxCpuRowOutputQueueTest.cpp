@@ -1354,8 +1354,8 @@ TEST_F(UcxCpuRowOutputQueueTest, wakeOneDoesNotChangeEos) {
   bool end = false;
   {
     std::lock_guard<std::mutex> lock(queue.mutex());
-    queue.addSourceLocked();
-    queue.addSourceLocked();
+    queue.addSourceLocked("q.4.0", "q.3.1", {256, 128});
+    queue.addSourceLocked("q.4.1", "q.3.1", {256, 128});
     for (int id = 0; id < 3; ++id) {
       EXPECT_EQ(queue.dequeueLocked(id, &end, &parked[id], &stale), nullptr);
     }

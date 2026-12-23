@@ -30,6 +30,7 @@
 #pragma once
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -148,11 +149,17 @@ struct CpuRowFrameWindows {
   }
 };
 
-// Optional diagnostic: producer-stage:consumer-stage:GiB. Match complete
-// Presto stage IDs; other edges (including the other join input) stay at 2.
+struct CpuRowWatermarks {
+  int32_t high;
+  int32_t low;
+};
+
+// Optional diagnostic: producer-stage:consumer-stage:GiB[:high:low].
+// Other edges keep the process watermarks and the 2 GiB byte budget.
 struct CpuRowFetchWindow {
   std::string from, to;
   uint64_t gib{2};
+  std::optional<CpuRowWatermarks> marks;
 
   static CpuRowFetchWindow parse(const char* raw, CpuRowFetchMode mode) {
     if (!raw) {
@@ -164,21 +171,46 @@ struct CpuRowFetchWindow {
     if (i != s.npos) {
       s = s.substr(i, s.find_last_not_of(ws) - i + 1);
     }
+    std::optional<CpuRowWatermarks> marks;
     const auto a = s.find(':');
-    const auto b = s.rfind(':');
+    const auto b = a == s.npos ? s.npos : s.find(':', a + 1);
+    const auto third = b == s.npos ? s.npos : s.find(':', b + 1);
+    if (third != s.npos) {
+      auto suffix = s.substr(third + 1);
+      const auto sep = suffix.find(':');
+      const auto number = [](std::string_view field) -> int32_t {
+        uint32_t value = 0;
+        const auto end = field.data() + field.size();
+        auto result = std::from_chars(field.data(), end, value);
+        if (result.ec != std::errc{} || result.ptr != end || value > 16384) {
+          throw std::invalid_argument("Invalid FETCH bundle watermark");
+        }
+        return static_cast<int32_t>(value);
+      };
+      if (sep == suffix.npos) {
+        throw std::invalid_argument("Expected both FETCH bundle watermarks");
+      }
+      marks = CpuRowWatermarks{
+          number(suffix.substr(0, sep)), number(suffix.substr(sep + 1))};
+      if (!marks->high || marks->low > marks->high) {
+        throw std::invalid_argument("Expected 0 <= low <= high and high > 0");
+      }
+      s = s.substr(0, third);
+    }
     const auto valid = [](std::string_view id) {
       return !id.empty() && id.find_first_not_of("0123456789") == id.npos;
     };
-    if (mode != CpuRowFetchMode::Pull || a == b || !valid(s.substr(0, a)) ||
-        !valid(s.substr(a + 1, b - a - 1)) ||
+    if (mode != CpuRowFetchMode::Pull || b == s.npos ||
+        !valid(s.substr(0, a)) || !valid(s.substr(a + 1, b - a - 1)) ||
         (s.substr(b + 1) != "2" && s.substr(b + 1) != "4")) {
       throw std::invalid_argument(
-          "VELOX_UCX_CPU_FETCH_WINDOW: use FROM:TO:2 or FROM:TO:4 with pull");
+          "VELOX_UCX_CPU_FETCH_WINDOW: use FROM:TO:GiB[:high:low] with pull (2 or 4 GiB)");
     }
     return {
         std::string(s.substr(0, a)),
         std::string(s.substr(a + 1, b - a - 1)),
-        s.back() == '4' ? 4U : 2U};
+        s.back() == '4' ? 4U : 2U,
+        marks};
   }
 
   bool matches(std::string_view producer, std::string_view consumer) const {
@@ -228,18 +260,25 @@ struct CpuRowFetchBudget {
   uint64_t queued{0}, reserved{0}, peak{0};
   uint64_t limit{kLimit}, peakQueued{0}, peakBundles{0};
   CpuRowFetchWait byteWait, countWait;
+  CpuRowWatermarks marks{};
   bool selected{false};
 
   void bind(
       const CpuRowFetchWindow& window,
       std::string_view producer,
       std::string_view consumer,
-      bool first) {
+      bool first,
+      CpuRowWatermarks inherited) {
     const bool match = window.matches(producer, consumer);
+    const auto effective = match ? window.marks.value_or(inherited) : inherited;
+    const auto bytes = match ? window.gib << 30 : kLimit;
     if (first) {
       selected = match;
-      limit = match ? window.gib << 30 : kLimit;
-    } else if (match != selected) {
+      limit = bytes;
+      marks = effective;
+    } else if (
+        match != selected || bytes != limit || marks.high != effective.high ||
+        marks.low != effective.low) {
       throw std::logic_error("Mixed FETCH window policies on one queue");
     }
   }

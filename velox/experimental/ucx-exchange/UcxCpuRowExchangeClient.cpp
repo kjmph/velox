@@ -35,7 +35,11 @@ void UcxCpuRowExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
       sourceToStart =
           UcxCpuRowExchangeSource::create(taskId_, remoteTaskId, queue_);
       sources_.push_back(sourceToStart);
-      queue_->addSourceLocked(sourceToStart->producerTaskId(), taskId_);
+      queue_->addSourceLocked(
+          sourceToStart->producerTaskId(),
+          taskId_,
+          {UcxCpuRowExchangeSource::backpressureHighWaterMark(),
+           UcxCpuRowExchangeSource::backpressureLowWaterMark()});
       sourceToStart->setRegistered();
     }
   }
@@ -97,8 +101,8 @@ UcxCpuRowReceivedPtr UcxCpuRowExchangeClient::next(
     // A parked consumer on an empty/low queue is also a receive-credit signal.
     // Source registration and this drain are linearized by queue_->mutex(), so
     // a source cannot park after the final low-water dequeue and lose its wake.
-    sourcesToResume = queue_->takeBackpressuredSourcesLocked(
-        UcxCpuRowExchangeSource::backpressureLowWaterMark());
+    sourcesToResume =
+        queue_->takeBackpressuredSourcesLocked(queue_->fetchBudget.marks.low);
   }
 
   for (auto& resume : sourcesToResume) {

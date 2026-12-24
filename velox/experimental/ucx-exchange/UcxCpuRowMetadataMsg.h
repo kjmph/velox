@@ -47,19 +47,19 @@ namespace facebook::velox::ucx_exchange {
 /// The receiver stitches frames into an IOBuf chain, which PrestoSerializer's
 /// stream reader walks natively.
 struct UcxCpuRowMetadataMsg {
+  static constexpr size_t kFixedBytes = kMetaHeaderSize +
+      sizeof(WireDataSizeType) + 2 * sizeof(WireLengthType) + sizeof(uint8_t);
+  static constexpr size_t kCompactBytes = 16 * 1024;
+
   WireDataSizeType dataSizeBytes{0};
   std::vector<WireDataSizeType> frameSizes;
   std::vector<WireRemainingElementType> remainingBytes;
   bool atEnd{false};
 
   uint32_t getSerializedSize() const {
-    uint64_t totalSize = sizeof(kMagicNumber) + sizeof(uint32_t);
-    totalSize += sizeof(dataSizeBytes);
-    totalSize += sizeof(WireLengthType); // numFrames count
+    uint64_t totalSize = kFixedBytes;
     totalSize += frameSizes.size() * sizeof(frameSizes[0]);
-    totalSize += sizeof(WireLengthType); // numRemaining count
     totalSize += remainingBytes.size() * sizeof(remainingBytes[0]);
-    totalSize += sizeof(uint8_t); // atEnd
     if (totalSize > std::numeric_limits<uint32_t>::max()) {
       return std::numeric_limits<uint32_t>::max();
     }
@@ -71,7 +71,9 @@ struct UcxCpuRowMetadataMsg {
   std::pair<std::shared_ptr<uint8_t>, size_t> serialize() const;
 
   /// Deserializes a UcxCpuRowMetadataMsg from a buffer produced by serialize().
-  static UcxCpuRowMetadataMsg deserialize(const uint8_t* buffer);
+  static UcxCpuRowMetadataMsg deserialize(
+      const uint8_t* buffer,
+      size_t capacity);
 };
 
 } // namespace facebook::velox::ucx_exchange

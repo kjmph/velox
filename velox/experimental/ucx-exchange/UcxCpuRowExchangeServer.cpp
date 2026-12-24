@@ -108,6 +108,22 @@ struct CpuRowMultiSendState {
 constexpr int64_t kFrameTargetBytes = 1L << 20; // 1 MiB
 constexpr int64_t kStandaloneFrameMinBytes = 512L << 10; // 512 KiB
 
+// Direct READY: seven words, a padded key on the first grant, and
+// (length, offset) for each range. Local tags instead send one length
+// per frame. Each short pack precedes a standalone frame or is the tail.
+static_assert(kFrameTargetBytes >= kStandaloneFrameMinBytes);
+static_assert(
+    UcxCpuRowMetadataMsg::kFixedBytes +
+        (7 + (CpuGetReady::kMaxKey + 7) / 8 + CpuGetTicket::kMaxRanges) *
+            sizeof(WireRemainingElementType) +
+        CpuGetTicket::kMaxRanges * sizeof(WireDataSizeType) <=
+    UcxCpuRowMetadataMsg::kCompactBytes);
+static_assert(
+    UcxCpuRowMetadataMsg::kFixedBytes +
+        (2 * (CpuRowFetchBudget::kGrant / kStandaloneFrameMinBytes) + 1) *
+            sizeof(WireDataSizeType) <=
+    UcxCpuRowMetadataMsg::kCompactBytes);
+
 // Bundle target. Multiple small queue chunks are coalesced up to this
 // many bytes per UCX send. We drain hard; modern boxes with hundreds
 // of GB of RAM can comfortably absorb tens of MB in flight per

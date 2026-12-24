@@ -1171,8 +1171,22 @@ bool UcxCpuRowExchangeSource::pauseForBackpressureIfNeeded() {
 }
 
 void UcxCpuRowExchangeSource::getMetadata(uint32_t sequenceNumber) {
-  auto metadataReq =
-      std::make_shared<CpuRowMetadataReceiveContext>(kMaxMetaBufSize);
+  // Bound only the tested direct FETCH protocol, including packed local
+  // tags. The same-process inbox can describe many more uncoalesced pages.
+  static const size_t capacity = []() -> size_t {
+    const auto* raw = std::getenv("VELOX_UCX_CPU_COMPACT_METADATA");
+    const bool compact = cpuRxEnabled(raw, "VELOX_UCX_CPU_COMPACT_METADATA") &&
+        cpuGetMode() == CpuGetMode::Direct &&
+        cpuRowFetchMode() == CpuRowFetchMode::Pull;
+    const auto size =
+        compact ? UcxCpuRowMetadataMsg::kCompactBytes : kMaxMetaBufSize;
+    if (raw) {
+      LOG(INFO) << "VERA_CPU_METADATA_RX_BYTES=" << size;
+    }
+    return size;
+  }();
+  const size_t bytes = selfStream_ ? kMaxMetaBufSize : capacity;
+  auto metadataReq = std::make_shared<CpuRowMetadataReceiveContext>(bytes);
   uint64_t metadataTag = getMetadataTag(partitionKeyHash_, sequenceNumber);
 
   std::weak_ptr<UcxCpuRowExchangeSource> weak = weak_from_this();
@@ -1180,7 +1194,7 @@ void UcxCpuRowExchangeSource::getMetadata(uint32_t sequenceNumber) {
       endpointRef_->endpoint_
           ->tagRecvBuilder(
               reinterpret_cast<void*>(metadataReq->buffer.data()),
-              kMaxMetaBufSize,
+              metadataReq->buffer.size(),
               ucxx::Tag{metadataTag},
               ucxx::TagMaskFull)
           .pythonFuture(false)
@@ -1263,7 +1277,8 @@ void UcxCpuRowExchangeSource::onMetadata(
     ptr->slotMetadataNs =
         CpuRowSlotTrace::now(); // after successful metadata receive
   }
-  ptr->metadata = UcxCpuRowMetadataMsg::deserialize(metadataBuffer.data());
+  ptr->metadata = UcxCpuRowMetadataMsg::deserialize(
+      metadataBuffer.data(), metadataBuffer.size());
 
   if (ptr->metadata.atEnd) {
     if (cpuRowFetchMode() != CpuRowFetchMode::Legacy &&

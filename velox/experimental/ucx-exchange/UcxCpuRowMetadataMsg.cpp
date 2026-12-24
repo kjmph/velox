@@ -117,8 +117,11 @@ std::pair<std::shared_ptr<uint8_t>, size_t> UcxCpuRowMetadataMsg::serialize()
       std::move(buffer), totalSize);
 }
 
-UcxCpuRowMetadataMsg UcxCpuRowMetadataMsg::deserialize(const uint8_t* buffer) {
+UcxCpuRowMetadataMsg UcxCpuRowMetadataMsg::deserialize(
+    const uint8_t* buffer,
+    size_t capacity) {
   VELOX_CHECK_NOT_NULL(buffer, "Cannot deserialize CPU row metadata from null");
+  VELOX_CHECK_GE(capacity, kMetaHeaderSize, "Incomplete CPU metadata header");
   const uint8_t* ptr = buffer;
 
   uint32_t magicNumber = 0;
@@ -142,6 +145,7 @@ UcxCpuRowMetadataMsg UcxCpuRowMetadataMsg::deserialize(const uint8_t* buffer) {
       totalSize,
       kMaxMetaBufSize);
 
+  VELOX_CHECK_LE(totalSize, capacity, "CPU metadata exceeds posted capacity");
   const uint8_t* endPtr = buffer + totalSize;
 
   UcxCpuRowMetadataMsg msg;

@@ -26,8 +26,42 @@
 #include <thread>
 
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
+#include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
 
 namespace facebook::velox::ucx_exchange {
+
+TEST(CpuRowMetadataTest, largestDirectReadyAndTruncatedReceives) {
+  CpuGetReady ready;
+  ready.key.assign(CpuGetReady::kMaxKey, 'k');
+  ready.offsets.resize(CpuGetTicket::kMaxRanges);
+  UcxCpuRowMetadataMsg msg;
+  msg.frameSizes.assign(ready.offsets.size(), 1);
+  msg.dataSizeBytes = msg.frameSizes.size();
+  msg.remainingBytes = ready.encode();
+  auto [buf, size] = msg.serialize();
+  ASSERT_LE(size, UcxCpuRowMetadataMsg::kCompactBytes);
+  auto decoded = UcxCpuRowMetadataMsg::deserialize(buf.get(), size);
+  EXPECT_EQ(decoded.frameSizes, msg.frameSizes);
+  EXPECT_EQ(decoded.remainingBytes, msg.remainingBytes);
+  EXPECT_ANY_THROW(UcxCpuRowMetadataMsg::deserialize(buf.get(), size - 1));
+  EXPECT_ANY_THROW(
+      UcxCpuRowMetadataMsg::deserialize(buf.get(), kMetaHeaderSize - 1));
+}
+
+TEST(CpuRowMetadataTest, largerPageHandoffRetainsFullCapacity) {
+  UcxCpuRowMetadataMsg msg;
+  msg.frameSizes.assign(65536, 1);
+  msg.dataSizeBytes = msg.frameSizes.size();
+  auto [buf, size] = msg.serialize();
+  ASSERT_GT(size, UcxCpuRowMetadataMsg::kCompactBytes);
+  EXPECT_ANY_THROW(
+      UcxCpuRowMetadataMsg::deserialize(
+          buf.get(), UcxCpuRowMetadataMsg::kCompactBytes));
+  EXPECT_EQ(
+      UcxCpuRowMetadataMsg::deserialize(buf.get(), size).frameSizes,
+      msg.frameSizes);
+}
 
 // Separate test process: Communicator is a start-once singleton. The test
 // binds kernel-assigned ephemeral ports, not the production host ports.

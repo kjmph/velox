@@ -200,16 +200,17 @@ struct CpuRowFetchWindow {
     const auto valid = [](std::string_view id) {
       return !id.empty() && id.find_first_not_of("0123456789") == id.npos;
     };
+    const auto gib = b == s.npos ? std::string_view{} : s.substr(b + 1);
     if (mode != CpuRowFetchMode::Pull || b == s.npos ||
         !valid(s.substr(0, a)) || !valid(s.substr(a + 1, b - a - 1)) ||
-        (s.substr(b + 1) != "2" && s.substr(b + 1) != "4")) {
+        (gib != "2" && gib != "4" && gib != "8")) {
       throw std::invalid_argument(
-          "VELOX_UCX_CPU_FETCH_WINDOW: use FROM:TO:GiB[:high:low] with pull (2 or 4 GiB)");
+          "VELOX_UCX_CPU_FETCH_WINDOW: use FROM:TO:GiB[:high:low] with pull (2, 4 or 8 GiB)");
     }
     return {
         std::string(s.substr(0, a)),
         std::string(s.substr(a + 1, b - a - 1)),
-        s.back() == '4' ? 4U : 2U,
+        static_cast<uint64_t>(gib.front() - '0'),
         marks};
   }
 

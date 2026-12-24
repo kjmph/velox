@@ -51,6 +51,9 @@ void verifyPolicy() {
         "4::3:2",
         "4:3:",
         "4:3:3",
+        "4:3:08",
+        "4:3:8x",
+        "4:3:16:2048:256",
         "4:3:4x",
         "4:3:4:256",
         "4:3:4:0:0",
@@ -66,6 +69,7 @@ void verifyPolicy() {
     rejects([&] { CpuRowFetchWindow::parse(raw, kPull); });
   }
   rejects([] { CpuRowFetchWindow::parse("4:3:4", CpuRowFetchMode::Push); });
+  rejects([] { CpuRowFetchWindow::parse("3:2:8", CpuRowFetchMode::Legacy); });
   const auto wide = CpuRowFetchWindow::parse(" \t4:3:4\n", kPull);
   check(wide.matches("q.4.0.5", "q.3.0.0"));
   check(!wide.matches("q.40.0", "q.3.0") && !wide.matches("q.4.1", "q.30.0"));
@@ -105,6 +109,34 @@ void verifyPolicy() {
   intervals.park(28);
   intervals.wake(30);
   check(intervals.parks == 3 && intervals.nanos == 16 && !intervals.since);
+}
+
+void verifyLargeWindow() {
+  const auto window = CpuRowFetchWindow::parse(" 3:2:8:2048:256\n", kPull);
+  const auto control = CpuRowFetchWindow::parse("3:2:4:2048:256", kPull);
+  CpuRowFetchBudget orders, lineitem;
+  orders.bind(window, "q.3.0", "q.2.0", true, kInherited);
+  lineitem.bind(window, "q.4.0", "q.2.0", true, kInherited);
+  check(orders.selected && orders.limit == 128 * kGrant);
+  check(orders.marks.high == 2048 && orders.marks.low == 256);
+  check(!lineitem.selected && lineitem.limit == 32 * kGrant);
+  check(lineitem.marks.high == 111 && lineitem.marks.low == 63);
+  rejects([&] { orders.bind(control, "q.3.1", "q.2.0", false, kInherited); });
+
+  // Cross 4 GiB in queued payload, not just in-flight reservations.
+  for (int i = 0; i < 104; ++i) {
+    check(orders.acquire());
+    orders.settle(kGrant);
+  }
+  check(orders.queued == 104 * kGrant && orders.peakQueued == orders.queued);
+  for (int i = 0; i < 24; ++i) {
+    check(orders.acquire());
+  }
+  check(!orders.acquire() && orders.peak == orders.limit);
+  while (orders.reserved) {
+    orders.settle(0);
+  }
+  check(orders.room() && orders.queued == 104 * kGrant);
 }
 
 void stress(const char* raw, uint64_t slots) {
@@ -165,9 +197,11 @@ void stress(const char* raw, uint64_t slots) {
 
 int main() {
   verifyPolicy();
+  verifyLargeWindow();
   stress("4:3:2", 32);
   stress("4:3:4:256:128", 64);
   stress("4:3:4:1024:512", 64);
+  stress("4:3:8:2048:256", 128);
   std::cout << "PASS: edge isolation, byte and count limits, wait accounting "
-               "and 1,800,000 concurrent reservations\n";
+               "and 2,400,000 concurrent reservations\n";
 }

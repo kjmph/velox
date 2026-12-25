@@ -30,19 +30,23 @@ class UcxCpuRowExchangeClient
       public std::enable_shared_from_this<UcxCpuRowExchangeClient> {
  public:
   static constexpr std::chrono::milliseconds kRequestDataMaxWait{100};
+  static constexpr int32_t kDefaultSizeWaitSec = 10;
 
   UcxCpuRowExchangeClient(
       std::string taskId,
       int destination,
       int32_t numberOfConsumers,
-      int32_t requestDataSizesMaxWaitSec = 10)
+      int32_t requestDataSizesMaxWaitSec = kDefaultSizeWaitSec,
+      std::string_view clientTags = {})
       : taskId_{std::move(taskId)},
         destination_(destination),
         kRequestDataSizesMaxWaitSec_(requestDataSizesMaxWaitSec),
         queue_(
             std::make_shared<UcxCpuRowExchangeQueue>(
                 numberOfConsumers,
-                CpuRowSlotTrace::stage(taskId_, "2."))) {
+                CpuRowSlotTrace::stage(taskId_, "2."),
+                UcxCpuRowExchangeQueue::configuredWakePolicy(),
+                clientTags)) {
     VELOX_CHECK_GE(
         destination, 0, "Exchange client destination must not be negative");
   }

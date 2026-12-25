@@ -111,6 +111,73 @@ void verifyPolicy() {
   check(intervals.parks == 3 && intervals.nanos == 16 && !intervals.since);
 }
 
+void verifyTaggedWindow() {
+  const auto base = CpuRowFetchWindow::parse("4:3:4:256:128", kPull);
+  check(!CpuRowTaggedWindow::parse(nullptr, kPull, base).matches("wide"));
+  for (auto raw :
+       {"",
+        "wide",
+        "=3:2:8",
+        "wide=",
+        "a,b=3:2:8",
+        "a b=3:2:8",
+        "wide=3:2:16",
+        "wide=3:2:8:8:9",
+        "wide=3:2:8=4"}) {
+    rejects([&] { CpuRowTaggedWindow::parse(raw, kPull, base); });
+  }
+  rejects([&] { CpuRowTaggedWindow::parse("wide=3:2:8", kPull, {}); });
+  rejects([&] {
+    CpuRowTaggedWindow::parse("wide=3:2:8", CpuRowFetchMode::Push, base);
+  });
+  check(setenv("VELOX_UCX_CPU_FETCH_MODE", "pull", 1) == 0);
+  check(setenv("VELOX_UCX_CPU_FETCH_WINDOW", "4:3:4:256:128", 1) == 0);
+  check(
+      setenv(
+          "VELOX_UCX_CPU_TAGGED_FETCH_WINDOW", "  wide=3:2:8:2048:256\n", 1) ==
+      0);
+
+  // Race first use and exercise overlapping queries with identical stage ids.
+  std::vector<std::thread> queries;
+  for (auto tags :
+       {"",
+        "wide",
+        "wider",
+        "x,wide",
+        "wide,x",
+        "x,wide,y",
+        "xwide",
+        "x,wi,y",
+        "WIDE",
+        "wide=3:2:8"}) {
+    queries.emplace_back([tags] {
+      const std::string_view s(tags);
+      const bool wide =
+          s == "wide" || s == "x,wide" || s == "wide,x" || s == "x,wide,y";
+      for (int i = 0; i < 10000; ++i) {
+        const auto* tagged = cpuRowTaggedWindow(std::string(s));
+        check((tagged != nullptr) == wide);
+        auto budget = [&](auto producer, auto consumer) {
+          CpuRowFetchBudget b;
+          const auto& w = cpuRowWindowForEdge(tagged, producer, consumer);
+          b.bind(w, producer, consumer, true, kInherited);
+          b.bind(w, producer, consumer, false, kInherited);
+          return b;
+        };
+        auto orders = budget("q.3.0", "q.2.0");
+        check(orders.limit == (wide ? 128 : 32) * kGrant);
+        check(orders.marks.high == (wide ? 2048 : kInherited.high));
+        check(orders.marks.low == (wide ? 256 : kInherited.low));
+        check(budget("q.4.0", "q.3.0").limit == 64 * kGrant);
+        check(budget("q.4.0", "q.2.0").limit == 32 * kGrant);
+      }
+    });
+  }
+  for (auto& query : queries) {
+    query.join();
+  }
+}
+
 void verifyLargeWindow() {
   const auto window = CpuRowFetchWindow::parse(" 3:2:8:2048:256\n", kPull);
   const auto control = CpuRowFetchWindow::parse("3:2:4:2048:256", kPull);
@@ -196,12 +263,14 @@ void stress(const char* raw, uint64_t slots) {
 } // namespace
 
 int main() {
+  verifyTaggedWindow();
   verifyPolicy();
   verifyLargeWindow();
   stress("4:3:2", 32);
   stress("4:3:4:256:128", 64);
   stress("4:3:4:1024:512", 64);
   stress("4:3:8:2048:256", 128);
-  std::cout << "PASS: edge isolation, byte and count limits, wait accounting "
-               "and 2,400,000 concurrent reservations\n";
+  std::cout
+      << "PASS: tag and edge isolation, byte and count limits, wait accounting "
+         "and 2,400,000 concurrent reservations\n";
 }

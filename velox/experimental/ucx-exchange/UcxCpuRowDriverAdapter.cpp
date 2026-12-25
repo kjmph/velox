@@ -28,6 +28,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/ByteStream.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/exec/Merge.h"
@@ -260,7 +261,11 @@ void registerCpuUcxExchangeTransport() {
   auto entry = exec::ExchangeTransportEntry::make<UcxCpuRowExchangeClient>(
       [](const exec::ExchangeClientContext& context) {
         return std::make_shared<UcxCpuRowExchangeClient>(
-            context.taskId, context.destination, context.numberOfConsumers);
+            context.taskId,
+            context.destination,
+            context.numberOfConsumers,
+            UcxCpuRowExchangeClient::kDefaultSizeWaitSec,
+            context.queryConfig.clientTags());
       },
       [](int32_t operatorId,
          exec::DriverCtx* ctx,

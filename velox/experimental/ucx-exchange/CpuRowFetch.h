@@ -231,6 +231,65 @@ inline const CpuRowFetchWindow& cpuRowFetchWindow() {
   return window;
 }
 
+// Stage numbers repeat across queries. Only an exact client tag opts into
+// the second edge, and only the worker specifies its limits.
+struct CpuRowTaggedWindow {
+  std::string tag;
+  CpuRowFetchWindow edge;
+
+  static CpuRowTaggedWindow
+  parse(const char* raw, CpuRowFetchMode mode, const CpuRowFetchWindow& base) {
+    if (!raw) {
+      return {};
+    }
+    constexpr std::string_view ws = " \t\r\n\v\f";
+    std::string_view s(raw);
+    const auto start = s.find_first_not_of(ws);
+    if (start != s.npos) {
+      s.remove_prefix(start);
+    }
+    const auto eq = s.find('=');
+    const auto tag = s.substr(0, eq);
+    if (base.from.empty() || eq == s.npos || tag.empty() ||
+        tag.find_first_of(ws) != tag.npos || tag.find(',') != tag.npos) {
+      throw std::invalid_argument(
+          "VELOX_UCX_CPU_TAGGED_FETCH_WINDOW requires a base window and TAG=FROM:TO:GiB[:high:low]");
+    }
+    return {
+        std::string(tag), CpuRowFetchWindow::parse(s.data() + eq + 1, mode)};
+  }
+
+  bool matches(std::string_view tags) const {
+    while (!tag.empty() && !tags.empty()) {
+      const auto comma = tags.find(',');
+      if (tags.substr(0, comma) == tag) {
+        return true;
+      }
+      if (comma == tags.npos) {
+        break;
+      }
+      tags.remove_prefix(comma + 1);
+    }
+    return false;
+  }
+};
+
+inline const CpuRowFetchWindow* cpuRowTaggedWindow(std::string_view tags) {
+  static const auto policy = CpuRowTaggedWindow::parse(
+      std::getenv("VELOX_UCX_CPU_TAGGED_FETCH_WINDOW"),
+      cpuRowFetchMode(),
+      cpuRowFetchWindow());
+  return policy.matches(tags) ? &policy.edge : nullptr;
+}
+
+inline const CpuRowFetchWindow& cpuRowWindowForEdge(
+    const CpuRowFetchWindow* tagged,
+    std::string_view producer,
+    std::string_view consumer) {
+  return tagged && tagged->matches(producer, consumer) ? *tagged
+                                                       : cpuRowFetchWindow();
+}
+
 // Time the union of wait-list intervals within one queue, not the sum
 // over sources. No per-bundle timestamp or cross-host clock comparison.
 struct CpuRowFetchWait {

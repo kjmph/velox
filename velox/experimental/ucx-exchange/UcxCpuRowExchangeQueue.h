@@ -40,10 +40,12 @@ class UcxCpuRowExchangeQueue {
   explicit UcxCpuRowExchangeQueue(
       int32_t numberOfConsumers,
       bool traceWait = false,
-      WakePolicy wakePolicy = configuredWakePolicy())
+      WakePolicy wakePolicy = configuredWakePolicy(),
+      std::string_view clientTags = {})
       : numberOfConsumers_{numberOfConsumers},
         traceWait_(traceWait),
-        wakePolicy_(wakePolicy) {
+        wakePolicy_(wakePolicy),
+        taggedWindow_(cpuRowTaggedWindow(clientTags)) {
     VELOX_CHECK_GE(numberOfConsumers, 1);
   }
 
@@ -121,8 +123,8 @@ class UcxCpuRowExchangeQueue {
       std::string_view consumer,
       CpuRowWatermarks inherited) {
     VELOX_CHECK(!noMoreSources_, "addSource called after noMoreSources");
-    fetchBudget.bind(
-        cpuRowFetchWindow(), producer, consumer, numSources_ == 0, inherited);
+    const auto& window = cpuRowWindowForEdge(taggedWindow_, producer, consumer);
+    fetchBudget.bind(window, producer, consumer, numSources_ == 0, inherited);
     if (cpuRowFetchMode() != CpuRowFetchMode::Legacy) {
       VELOX_CHECK_LT(
           static_cast<uint64_t>(numSources_),
@@ -189,6 +191,8 @@ class UcxCpuRowExchangeQueue {
   const int32_t numberOfConsumers_;
   const bool traceWait_;
   const WakePolicy wakePolicy_;
+  // Immutable, static lifetime. Never retain the query's clientTags view.
+  const CpuRowFetchWindow* const taggedWindow_;
   int64_t emptyWaitSince_{0}; // protected by mutex_; excludes EOS-only tail
   void observeEmptyWaitLocked() {
     if (traceWait_ && emptyWaitSince_ == 0 && queue_.empty() &&

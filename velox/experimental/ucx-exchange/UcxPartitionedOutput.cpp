@@ -116,21 +116,21 @@ std::unique_ptr<cudf::column> createKeyNullMask(
     cudf::table_view tableView,
     const std::vector<cudf::size_type>& partitionKeyIndices,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) {
+    cuda::mr::device_resource_ref mr) {
   VELOX_CHECK(!partitionKeyIndices.empty());
 
-  auto result =
-      cudf::is_null(tableView.column(partitionKeyIndices[0]), stream, mr);
+  auto result = cudf::is_null(
+      tableView.column(partitionKeyIndices[0]), stream, withTempMr(mr));
   for (size_t i = 1; i < partitionKeyIndices.size(); ++i) {
-    auto keyIsNull =
-        cudf::is_null(tableView.column(partitionKeyIndices[i]), stream, mr);
+    auto keyIsNull = cudf::is_null(
+        tableView.column(partitionKeyIndices[i]), stream, withTempMr(mr));
     result = cudf::binary_operation(
         result->view(),
         keyIsNull->view(),
         cudf::binary_operator::LOGICAL_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        mr);
+        withTempMr(mr));
   }
   return result;
 }
@@ -426,8 +426,11 @@ bool UcxPartitionedOutput::prepareReplicateNullsAndAny(
     // skip null replication.
     if (key.nullable() &&
         cudf::null_count(
-            key.null_mask(), key.offset(), key.offset() + key.size(), stream) >
-            0) {
+            key.null_mask(),
+            key.offset(),
+            key.offset() + key.size(),
+            stream,
+            tempMrs()) > 0) {
       nullKeyIndices.push_back(cudfKeyIndex);
     }
   }
@@ -444,7 +447,8 @@ bool UcxPartitionedOutput::prepareReplicateNullsAndAny(
     const auto slices = cudf::slice(
         input.tableView,
         {0, 1, 1, static_cast<cudf::size_type>(input.numRows)},
-        stream);
+        stream,
+        tempMrs());
     VELOX_CHECK_EQ(slices.size(), 2);
     const auto replicatedEstimate = proportionalBytes(
         std::max<int64_t>(input.estimatedBytes, 0),
@@ -475,7 +479,7 @@ bool UcxPartitionedOutput::prepareReplicateNullsAndAny(
   if (needsArbitraryRow) {
     auto maskView = replicateMask->mutable_view();
     const auto trueScalar =
-        cudf::numeric_scalar<bool>(true, true, stream, get_temp_mr());
+        cudf::numeric_scalar<bool>(true, true, stream, tempMrs());
     cudf::fill_in_place(
         maskView, 0, 1, trueScalar, stream, cudf::memory_resources{mr, mr});
   }
@@ -484,9 +488,9 @@ bool UcxPartitionedOutput::prepareReplicateNullsAndAny(
   // rows and the arbitrary row are removed from the hash-routed half so they
   // cannot be emitted once by hashing and again by replication.
   auto replicatedRows = cudf::apply_retention_mask(
-      input.tableView, replicateMask->view(), stream, mr);
+      input.tableView, replicateMask->view(), stream, withTempMr(mr));
   auto routedRows = cudf::apply_deletion_mask(
-      input.tableView, replicateMask->view(), stream, mr);
+      input.tableView, replicateMask->view(), stream, withTempMr(mr));
   stream.sync();
 
   const auto replicatedCount = replicatedRows->num_rows();
@@ -641,7 +645,8 @@ bool UcxPartitionedOutput::drainPendingReplicatedBatch() {
 
       auto slice = [&](cudf::size_type end) {
         std::vector<cudf::size_type> offsets{nextRow, end};
-        auto slices = cudf::slice(batch.tableView, offsets, batch.stream);
+        auto slices =
+            cudf::slice(batch.tableView, offsets, batch.stream, tempMrs());
         VELOX_CHECK_EQ(slices.size(), 1);
         return slices.front();
       };
@@ -649,7 +654,7 @@ bool UcxPartitionedOutput::drainPendingReplicatedBatch() {
       uint64_t exactBytes = 0;
       try {
         exactBytes =
-            cudf::packed_size(slice(chunkEnd), batch.stream, get_temp_mr());
+            cudf::packed_size(slice(chunkEnd), batch.stream, tempMrs());
         while (exactBytes > transferWindow && chunkEnd - nextRow > 1) {
           const auto currentRows = chunkEnd - nextRow;
           const auto adjustedRows = std::clamp<cudf::size_type>(
@@ -661,7 +666,7 @@ bool UcxPartitionedOutput::drainPendingReplicatedBatch() {
               currentRows - 1);
           chunkEnd = nextRow + adjustedRows;
           exactBytes =
-              cudf::packed_size(slice(chunkEnd), batch.stream, get_temp_mr());
+              cudf::packed_size(slice(chunkEnd), batch.stream, tempMrs());
         }
       } catch (const std::bad_alloc&) {
         if (!recordAllocationPressure(
@@ -716,7 +721,8 @@ bool UcxPartitionedOutput::drainPendingReplicatedBatch() {
       std::optional<cudf::packed_columns> packedColumns;
       try {
         packedColumns.emplace(
-            cudf::pack(slice(chunkEnd), batch.stream, get_output_mr()));
+            cudf::pack(
+                slice(chunkEnd), batch.stream, withTempMr(get_output_mr())));
       } catch (const std::bad_alloc&) {
         // Do not let our own reservation make the capacity wait immediately
         // ready. A retry is useful only if already-retained output can wake it.
@@ -855,8 +861,8 @@ void UcxPartitionedOutput::partitionPendingInputBatch() {
       } else {
         VELOX_CHECK_EQ(input.tableView.num_rows(), input.numRows);
       }
-      auto packedColumns =
-          cudf::pack(input.tableView, input.stream, get_output_mr());
+      auto packedColumns = cudf::pack(
+          input.tableView, input.stream, withTempMr(get_output_mr()));
       input.stream.sync();
       auto packedColumnsPtr = std::make_unique<cudf::packed_columns>(
           std::move(packedColumns.metadata), std::move(packedColumns.gpu_data));
@@ -910,8 +916,8 @@ void UcxPartitionedOutput::partitionPendingInputBatch() {
         if (numRows == 0) {
           return;
         }
-        auto packedCols =
-            cudf::pack(input.tableView, input.stream, get_output_mr());
+        auto packedCols = cudf::pack(
+            input.tableView, input.stream, withTempMr(get_output_mr()));
         payloads.push_back(
             EmptyPayload{
                 destination,
@@ -1114,7 +1120,8 @@ void UcxPartitionedOutput::flushPending() {
           // Slicing may read the null mask to count nulls. Order that read
           // after the input's kernels before joining the inputs for
           // concatenation.
-          auto slices = cudf::slice(ownerView, offsets, input.owner->stream());
+          auto slices =
+              cudf::slice(ownerView, offsets, input.owner->stream(), tempMrs());
           VELOX_CHECK_EQ(slices.size(), 1);
           selectedView = slices.front();
         }
@@ -1133,9 +1140,8 @@ void UcxPartitionedOutput::flushPending() {
             "facebook::velox::ucx_exchange::UcxPartitionedOutput::"
             "flushPending::concatenate",
             nullptr);
-        mergedTable = cudf::concatenate(views, stream, get_temp_mr());
-        orderCudfVectorDeallocationsAfterStream(
-            vectorOwners, inputStreams, stream);
+        mergedTable = cudf::concatenate(views, stream, tempMrs());
+        orderCudfVectorDeallocationsAfterStream(vectorOwners, stream);
         vectorOwners.clear();
         tableView = mergedTable->view();
       }
@@ -1473,9 +1479,9 @@ uint64_t UcxPartitionedOutput::exactPartitionBytes(
   }
 
   std::vector<cudf::size_type> offsets{start, end};
-  auto views = cudf::slice(batch.tableView, offsets, batch.stream);
+  auto views = cudf::slice(batch.tableView, offsets, batch.stream, tempMrs());
   VELOX_CHECK_EQ(views.size(), 1);
-  return cudf::packed_size(views[0], batch.stream, get_temp_mr());
+  return cudf::packed_size(views[0], batch.stream, tempMrs());
 }
 
 // Estimate a row chunk size that keeps each packed UCX payload under the given
@@ -1747,7 +1753,8 @@ bool UcxPartitionedOutput::tryDrainWithContiguousSplit(
     VELOX_CHECK_LT(sliceStart, sliceEnd);
 
     std::vector<cudf::size_type> sliceOffsets{sliceStart, sliceEnd};
-    auto slices = cudf::slice(batch.tableView, sliceOffsets, batch.stream);
+    auto slices =
+        cudf::slice(batch.tableView, sliceOffsets, batch.stream, tempMrs());
     VELOX_CHECK_EQ(slices.size(), 1);
 
     std::vector<cudf::size_type> splitOffsets;
@@ -1759,7 +1766,7 @@ bool UcxPartitionedOutput::tryDrainWithContiguousSplit(
     std::vector<cudf::packed_table> contiguousTables;
     try {
       contiguousTables = cudf::contiguous_split(
-          slices[0], splitOffsets, batch.stream, get_output_mr());
+          slices[0], splitOffsets, batch.stream, withTempMr(get_output_mr()));
     } catch (const std::bad_alloc&) {
       recordContiguousSplitPressure();
       return false;
@@ -1950,7 +1957,10 @@ bool UcxPartitionedOutput::tryDrainWithFullContiguousSplit(
   std::vector<cudf::packed_table> contiguousTables;
   try {
     contiguousTables = cudf::contiguous_split(
-        batch.tableView, splitOffsets, batch.stream, get_output_mr());
+        batch.tableView,
+        splitOffsets,
+        batch.stream,
+        withTempMr(get_output_mr()));
   } catch (const std::bad_alloc&) {
     recordFullSplitPressure();
     return false;
@@ -2181,13 +2191,14 @@ bool UcxPartitionedOutput::drainPendingPartitionedBatch() {
 
         std::vector<cudf::size_type> sliceOffsets{chunkStart, chunkEnd};
         auto tableSlices =
-            cudf::slice(batch.tableView, sliceOffsets, batch.stream);
+            cudf::slice(batch.tableView, sliceOffsets, batch.stream, tempMrs());
         VELOX_CHECK_EQ(tableSlices.size(), 1);
 
         std::optional<cudf::packed_columns> packedCols;
         try {
           packedCols.emplace(
-              cudf::pack(tableSlices[0], batch.stream, get_output_mr()));
+              cudf::pack(
+                  tableSlices[0], batch.stream, withTempMr(get_output_mr())));
         } catch (const std::bad_alloc&) {
           // Release this attempt's reservation before asking for a queue-drain
           // wakeup. Otherwise this reservation can wake its own retry and spin

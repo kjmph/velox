@@ -372,6 +372,12 @@ TEST(
 
   communicatorThread.join();
   stopGuard.dismiss();
+#ifndef VELOX_ENABLE_CUDF
+  // Accepted and cached data endpoints must not remain live on workers
+  // which can no longer process a handshake or cancellation.
+  EXPECT_FALSE(communicator->progressReady());
+  EXPECT_EQ(endpointRef->endpoint_->getHandle(), nullptr);
+#endif
   asyncShutdownElement->join();
   EXPECT_TRUE(asyncShutdownElement->processedAfterClose());
   EXPECT_FALSE(asyncShutdownElement->forced());

@@ -114,11 +114,11 @@ struct HandshakeMsg {
 };
 
 constexpr uint32_t kCpuRowHandshakeMagic = 0x43505558; // "CPUX"
-constexpr uint16_t kCpuRowHandshakeVersion = 1;
+constexpr uint16_t kCpuRowHandshakeVersion = 2;
 constexpr uint32_t kCpuRowHandshakeResponseMagic = 0x43505258; // "CPRX"
-constexpr uint16_t kCpuRowHandshakeResponseVersion = 1;
+constexpr uint16_t kCpuRowHandshakeResponseVersion = 2;
 constexpr uint32_t kCpuRowHandshakeAckMagic = 0x4350414b; // "CPAK"
-constexpr uint16_t kCpuRowHandshakeAckVersion = 1;
+constexpr uint16_t kCpuRowHandshakeAckVersion = 2;
 constexpr uint32_t kCpuRowAbortMagic = 0x43504142; // "CPAB"
 constexpr uint16_t kCpuRowAbortVersion = 1;
 constexpr uint32_t kMaxCpuRowWorkerAddressBytes = 4096;
@@ -126,14 +126,11 @@ constexpr uint32_t kMaxCpuRowWorkerAddressBytes = 4096;
 enum class CpuRowDataEndpointMode : uint8_t {
   kBootstrap = 0,
   kSameHostWorkerAddress = 1,
-  // Rejected responses use a mode that old version-1 sources already reject
-  // as unsupported, preventing them from waiting forever for metadata.
+  kRemoteWorkerAddress = 2,
   kRejected = 0xff,
 };
 
 /// Admission result returned by the producer in the CPU-row handshake.
-/// This occupies one byte that was reserved in version 1 of the response, so
-/// accepted handshakes remain wire-compatible with existing workers.
 enum class CpuRowHandshakeResponseStatus : uint8_t {
   kAccepted = 0,
   kTaskRemoved = 1,
@@ -158,6 +155,10 @@ struct CpuRowHandshakeHeader {
   /// select posix/sysv/cma locally while preserving error handling for
   /// cross-host endpoints.
   uint32_t sourceHostIdHash{0};
+  // Unlike the namespace identity above, this disambiguates two processes
+  // with different IPC namespaces on the same physical machine.
+  uint32_t sourceBootHash{0};
+  uint32_t sourceStream{0};
 };
 
 /// CPU-row handshake response envelope. The listener endpoint remains the
@@ -174,10 +175,12 @@ struct CpuRowHandshakeResponseHeader {
   uint8_t reserved[2]{};
   uint32_t serverWorkerAddressBytes{0};
   uint32_t serverHostIdHash{0};
+  uint32_t serverBootHash{0};
+  uint32_t producerStream{0};
 };
 
 static_assert(std::is_standard_layout_v<CpuRowHandshakeResponseHeader>);
-static_assert(sizeof(CpuRowHandshakeResponseHeader) == 20);
+static_assert(sizeof(CpuRowHandshakeResponseHeader) == 28);
 static_assert(offsetof(CpuRowHandshakeResponseHeader, dataEndpointMode) == 8);
 static_assert(offsetof(CpuRowHandshakeResponseHeader, status) == 9);
 static_assert(
@@ -192,11 +195,12 @@ struct CpuRowHandshakeAckHeader {
   uint32_t magic{kCpuRowHandshakeAckMagic};
   uint16_t version{kCpuRowHandshakeAckVersion};
   uint16_t headerSize{sizeof(CpuRowHandshakeAckHeader)};
+  uint32_t getDepth{0}; // Zero declines GET and keeps tagged payloads.
 };
 
 /// Per-partition CPU-row abort request. The source sends this only after its
 /// handshake was accepted. The server stops pulling new output, lets its
-/// single in-flight bundle finish, then sends the ordinary final metadata
+/// outstanding bundles finish, then sends the ordinary final metadata
 /// marker. Reusing the sequenced final marker prevents an abort ACK from
 /// overtaking data that the source still needs to drain.
 struct CpuRowAbortHeader {

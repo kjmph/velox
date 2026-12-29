@@ -19,6 +19,8 @@
 #include <cstring>
 #include "velox/common/EnumDefine.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetArena.h"
+#include "velox/experimental/ucx-exchange/CpuGetFailure.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
 #include "velox/experimental/ucx-exchange/CpuRowPayloadCopy.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowMetadataMsg.h"
@@ -49,9 +51,6 @@ serverStateNames() {
           };
   return kNames;
 }
-
-// Keep CPU row exchange single-flight to match the receive-side state machine.
-constexpr uint32_t kMaxInFlightBundles = 1;
 
 } // namespace
 
@@ -94,15 +93,6 @@ struct CpuRowMultiSendState {
 constexpr int64_t kFrameTargetBytes = 1L << 20; // 1 MiB
 constexpr int64_t kStandaloneFrameMinBytes = 512L << 10; // 512 KiB
 
-// Bundle target. Multiple small queue chunks are coalesced up to this
-// many bytes per UCX send. We drain hard; modern boxes with hundreds
-// of GB of RAM can comfortably absorb tens of MB in flight per
-// destination, and the per-send overhead (tag-matching, callback
-// dispatch, single-threaded Communicator progress) dominates over the
-// memory cost. Tail sends (queue contents below this target) ship as
-// whatever is queued.
-constexpr int64_t kBundleTargetBytes = 64L << 20; // 64 MiB
-
 void UcxCpuRowExchangeServer::setState(ServerState newState) {
   state_.store(newState, std::memory_order_seq_cst);
 }
@@ -111,11 +101,13 @@ UcxCpuRowExchangeServer::UcxCpuRowExchangeServer(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool waitForDataEndpointAck)
+    bool waitForDataEndpointAck,
+    uint8_t getDepth)
     : CommElement(communicator, endpointRef, true),
       partitionKey_(key),
-      partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
+      producerStream_(nextCpuStream()),
       waitForDataEndpointAck_(waitForDataEndpointAck),
+      getDepth_(getDepth),
       queueMgr_(UcxCpuRowOutputQueueManager::getInstanceRef()) {
   setState(ServerState::Created);
 }
@@ -125,70 +117,106 @@ std::shared_ptr<UcxCpuRowExchangeServer> UcxCpuRowExchangeServer::create(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool waitForDataEndpointAck) {
+    bool waitForDataEndpointAck,
+    uint8_t getDepth) {
   return std::shared_ptr<UcxCpuRowExchangeServer>(new UcxCpuRowExchangeServer(
-      communicator, endpointRef, key, waitForDataEndpointAck));
+      communicator, endpointRef, key, waitForDataEndpointAck, getDepth));
 }
 
 void UcxCpuRowExchangeServer::process() {
-  while (true) {
-    drainStateEvents();
-    if (abortRequested_.load(std::memory_order_acquire)) {
-      processAbort();
-      return;
-    }
-    if (!activated_.load(std::memory_order_acquire)) {
-      return;
-    }
-    if (closed_.load(std::memory_order_acquire)) {
-      return;
-    }
-
-    switch (state_) {
-      case ServerState::Created:
-        if (waitForDataEndpointAck_ && !dataEndpointAckReceived_) {
-          setState(ServerState::WaitingForDataEndpointAck);
-          return;
-        }
-        setState(ServerState::ReadyToTransfer);
-        continue;
-      case ServerState::WaitingForDataEndpointAck:
+  try {
+    while (true) {
+      if (closed_.load())
         return;
-      case ServerState::ReadyToTransfer:
-      case ServerState::WaitingForDataFromQueue:
-      case ServerState::DataReady:
-      case ServerState::WaitingForSendComplete:
-        fillSendWindow();
-        if (getState() == ServerState::Done) {
-          continue;
-        }
+      drainStateEvents();
+      if (closed_.load())
         return;
-      case ServerState::WaitingForFinalMetadataComplete:
-        maybeFinish();
-        if (getState() == ServerState::Done) {
-          continue;
-        }
-        return;
-      case ServerState::Done:
+      if (getState() == ServerState::Done) {
         close();
         return;
-    };
+      }
+      if (abortRequested_.load(std::memory_order_acquire)) {
+        processAbort();
+        return;
+      }
+      if (!activated_.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (closed_.load(std::memory_order_acquire)) {
+        return;
+      }
+
+      switch (state_) {
+        case ServerState::Created:
+          if (waitForDataEndpointAck_ && !dataEndpointAckReceived_) {
+            setState(ServerState::WaitingForDataEndpointAck);
+            return;
+          }
+          setState(ServerState::ReadyToTransfer);
+          continue;
+        case ServerState::WaitingForDataEndpointAck:
+          return;
+        case ServerState::ReadyToTransfer:
+        case ServerState::WaitingForDataFromQueue:
+        case ServerState::DataReady:
+        case ServerState::WaitingForSendComplete:
+          fillSendWindow();
+          if (getState() == ServerState::Done) {
+            continue;
+          }
+          return;
+        case ServerState::WaitingForFinalMetadataComplete:
+          maybeFinish();
+          if (getState() == ServerState::Done) {
+            continue;
+          }
+          return;
+        case ServerState::Done:
+          close();
+          return;
+      };
+    }
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "CPU exchange server failed: " << e.what();
+    close();
   }
 }
 
 bool UcxCpuRowExchangeServer::activate() {
+  std::lock_guard<std::recursive_mutex> processLock(processMutex_);
   AdmissionState expected = AdmissionState::Pending;
   if (!admissionState_.compare_exchange_strong(
           expected, AdmissionState::Accepted, std::memory_order_acq_rel)) {
     return false;
   }
 
-  bool expectedActivation = false;
-  if (activated_.compare_exchange_strong(
-          expectedActivation, true, std::memory_order_acq_rel)) {
+  try {
+    if (waitForDataEndpointAck_) {
+      VELOX_CHECK(bootstrap_ && sourceStream_ && (!getDepth_ || cookie_));
+      failure_ = std::make_shared<CpuGetFailure>(
+          bootstrap_,
+          producerStream_,
+          sourceStream_,
+          [weak = weak_from_this()] {
+            if (auto self = weak.lock()) {
+              self->notifyFailure();
+            }
+          });
+      postDataEndpointAckReceive();
+      postAbortReceive();
+    }
+    activated_.store(true, std::memory_order_release);
     communicator_->addToWorkQueue(getSelfPtr());
+    return true;
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Could not activate CPU exchange: " << e.what();
+    close();
+    return false;
   }
-  return true;
+}
+
+void UcxCpuRowExchangeServer::notifyFailure() {
+  enqueueStateEvent(getSelfPtr(), [this] { close(); });
 }
 
 void UcxCpuRowExchangeServer::requestAbort() {
@@ -217,6 +245,20 @@ void UcxCpuRowExchangeServer::close() {
   }
   pendingData_.reset();
   hasPendingData_ = false;
+  if (failure_) {
+    failure_->finish(
+        *communicator_, !finalMetadataCompleted_ && activated_.load());
+    failure_.reset();
+  }
+  if (activated_.load() && !finalMetadataSent_) {
+    // A bad destination can make the initial queue lookup throw. Do not
+    // let a second exception here bypass request cleanup and unregister.
+    try {
+      finishDestination();
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Could not retire CPU exchange destination: " << e.what();
+    }
+  }
   outputQueue_.reset();
 
   if (communicator_) {
@@ -238,6 +280,7 @@ void UcxCpuRowExchangeServer::close() {
     dataRequests_.clear();
 
     std::vector<std::shared_ptr<ucxx::Request>> receiveRequests;
+    receiveRequests.swap(releases_);
     receiveRequests.reserve(
         (dataEndpointAckRequest_ ? 1 : 0) + (abortRequest_ ? 1 : 0));
     if (dataEndpointAckRequest_) {
@@ -246,11 +289,17 @@ void UcxCpuRowExchangeServer::close() {
     if (abortRequest_) {
       receiveRequests.push_back(std::move(abortRequest_));
     }
-    communicator_->deferTagReceiveCancellation(std::move(receiveRequests));
+    communicator_->deferTagReceiveCancellation(
+        std::move(receiveRequests),
+        endpointRef_ ? endpointRef_->progressLane : 0);
   }
 
   auto self = getSelfPtr();
   queueMgr_->unregisterExchangeServer(self);
+  if (bootstrap_) {
+    bootstrap_->removeCommElem(self);
+    bootstrap_.reset();
+  }
   if (endpointRef_) {
     auto endpointRef = std::move(endpointRef_);
     endpointRef->removeCommElem(self);
@@ -279,7 +328,7 @@ void UcxCpuRowExchangeServer::postDataEndpointAckReceive() {
   }
 
   auto ack = std::make_shared<CpuRowHandshakeAckHeader>();
-  uint64_t ackTag = getHandshakeAckTag(partitionKeyHash_);
+  uint64_t ackTag = cpuTag(getHandshakeAckTag(producerStream_));
 
   std::weak_ptr<UcxCpuRowExchangeServer> weak = weak_from_this();
   auto callbackOnce = std::make_shared<CpuRowCallbackOnce>();
@@ -304,6 +353,7 @@ void UcxCpuRowExchangeServer::postDataEndpointAckReceive() {
           })
           .callbackData(ack)
           .build();
+  finishCpuSubmission(endpointRef_->endpoint_, dataEndpointAckRequest_);
 }
 
 void UcxCpuRowExchangeServer::postAbortReceive() {
@@ -312,7 +362,7 @@ void UcxCpuRowExchangeServer::postAbortReceive() {
   }
 
   auto abort = std::make_shared<CpuRowAbortHeader>();
-  const uint64_t abortTag = getCpuRowAbortTag(partitionKeyHash_);
+  const uint64_t abortTag = cpuTag(getCpuRowAbortTag(producerStream_));
 
   std::weak_ptr<UcxCpuRowExchangeServer> weak = weak_from_this();
   auto callbackOnce = std::make_shared<CpuRowCallbackOnce>();
@@ -340,6 +390,7 @@ void UcxCpuRowExchangeServer::postAbortReceive() {
           })
           .callbackData(abort)
           .build();
+  finishCpuSubmission(endpointRef_->endpoint_, abortRequest_);
 }
 
 void UcxCpuRowExchangeServer::onAbortRequest(
@@ -366,6 +417,7 @@ void UcxCpuRowExchangeServer::onAbortRequest(
     postAbortReceive();
     return;
   }
+  peerAborted_ = true;
   requestAbort();
 }
 
@@ -425,6 +477,13 @@ void UcxCpuRowExchangeServer::onDataEndpointAck(
     return;
   }
 
+  VELOX_CHECK(
+      !ack->getDepth || ack->getDepth == getDepth_,
+      "Invalid CPU GET acknowledgement");
+  getDepth_ = ack->getDepth;
+  if (getDepth_) {
+    communicator_->enableDirectSerialization();
+  }
   dataEndpointAckReceived_ = true;
   setState(ServerState::ReadyToTransfer);
 }
@@ -435,11 +494,20 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
     return;
   }
 
-  while (inFlightSends_ < kMaxInFlightBundles) {
+  auto completed = [](const auto& req) { return req->isCompleted(); };
+  std::erase_if(metaRequests_, completed);
+  std::erase_if(dataRequests_, completed);
+  std::erase_if(releases_, completed);
+  while (!taggedInFlight_ &&
+         inFlightSends_ < std::max<unsigned>(1, getDepth_) &&
+         !finalMetadataSent_) {
     if (abortRequested_.load(std::memory_order_acquire)) {
       return;
     }
     if (hasPendingData_) {
+      // Do not announce EOS while a receiver may still be reading.
+      if (!pendingData_ && inFlightSends_)
+        return;
       auto data = std::move(pendingData_);
       hasPendingData_ = false;
       if (!data) {
@@ -450,6 +518,10 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
       continue;
     }
 
+    // A pending notification already owns the FIFO head, even if another
+    // driver has since enqueued more data. Never let RELEASE overtake it.
+    if (waitingForData_)
+      return;
     auto data = outputQueue_
         ? outputQueue_->tryGetData(partitionKey_.destination)
         : nullptr;
@@ -458,9 +530,7 @@ void UcxCpuRowExchangeServer::fillSendWindow() {
       continue;
     }
 
-    if (!waitingForData_) {
-      requestData();
-    }
+    requestData();
     return;
   }
 }
@@ -512,19 +582,23 @@ void UcxCpuRowExchangeServer::sendData(
   if (abortRequested_.load(std::memory_order_acquire)) {
     return;
   }
-  // Drain the queue up to kBundleTargetBytes. The collected chunks are
-  // then packed into ~kFrameTargetBytes frames before the metadata is
-  // built; the receiver allocates one buffer per frame and we must
-  // advertise the post-pack sizes, not the per-chunk sizes.
+  VELOX_CHECK_LT(
+      sequenceNumber_,
+      CpuGetTicket::kMaxSequence,
+      "CPU sequence would overflow UCX tag");
+  const auto target =
+      static_cast<int64_t>(communicator_->cpuSettings().bundleBytes);
   std::vector<std::shared_ptr<UcxCpuRowPayload>> chunks;
   int64_t combinedBytes = 0;
   if (firstChunk) {
     combinedBytes = firstChunk->numBytes;
     chunks.push_back(std::move(firstChunk));
-    while (combinedBytes < kBundleTargetBytes) {
+    while (combinedBytes < target && chunks.size() < CpuGetTicket::kMaxRanges) {
       VELOX_CHECK_NOT_NULL(
           outputQueue_, "CPU row output queue is missing while bundling");
-      auto extra = outputQueue_->tryGetData(partitionKey_.destination);
+      auto extra = outputQueue_->tryGetData(
+          partitionKey_.destination,
+          static_cast<int64_t>(CpuGetTicket::kCapacity) - combinedBytes);
       if (!extra) {
         break;
       }
@@ -544,7 +618,72 @@ void UcxCpuRowExchangeServer::sendData(
   // already large enough to stand alone.
   auto multiState = std::make_shared<CpuRowMultiSendState>();
 
-  if (!chunks.empty()) {
+  std::optional<CpuGetReady> ready;
+  if (getDepth_ &&
+      combinedBytes <= static_cast<int64_t>(CpuGetTicket::kCapacity) &&
+      std::all_of(chunks.begin(), chunks.end(), [](const auto& chunk) {
+        return chunk->directPage != nullptr;
+      })) {
+    auto arena = communicator_->cpuGetArena(endpointRef_->progressLane);
+    VELOX_CHECK_NOT_NULL(arena);
+    CpuGetArena::Pages pages;
+    pages.reserve(chunks.size());
+    for (auto& chunk : chunks) {
+      const auto& page = chunk->directPage;
+      VELOX_CHECK_GT(chunk->numBytes, 0);
+      const auto size = static_cast<size_t>(chunk->numBytes);
+      VELOX_CHECK_LE(size, page->capacity());
+      VELOX_CHECK_EQ(size, chunk->data->length());
+      VELOX_CHECK(chunk->data->data() == page->data());
+      pages.push_back(page);
+      multiState->frames.push_back({page->data(), size, nullptr, nullptr});
+    }
+    ready = arena->publish(
+        sequenceNumber,
+        producerStream_,
+        combinedBytes,
+        std::move(pages),
+        !sentKey_);
+    sentKey_ = true;
+    // Post RELEASE before publishing READY. Only a matching completion may
+    // free these pages. A failed request leaves the registration quarantined.
+    auto reply = std::make_shared<CpuGetTicket>();
+    auto once = std::make_shared<CpuRowCallbackOnce>();
+    auto weak = weak_from_this();
+    auto req =
+        endpointRef_->endpoint_
+            ->tagRecvBuilder(
+                reply.get(),
+                sizeof(*reply),
+                ucxx::Tag{ready->ticket.tag()},
+                ucxx::TagMaskFull)
+            .pythonFuture(false)
+            .callbackFunction(
+                [weak, arena, once, ticket = ready->ticket](
+                    ucs_status_t status, std::shared_ptr<void> arg) {
+                  if (!once->tryClaim())
+                    return;
+                  if (status == UCS_OK &&
+                      !arena->retire(
+                          ticket, *std::static_pointer_cast<CpuGetTicket>(arg)))
+                    status = UCS_ERR_INVALID_PARAM;
+                  if (auto self = weak.lock()) {
+                    self->enqueueStateEvent(self, [raw = self.get(), status] {
+                      if (status != UCS_OK) {
+                        LOG(ERROR) << "CPU GET release failed: "
+                                   << ucs_status_string(status);
+                        raw->close();
+                        return;
+                      }
+                      raw->sendComplete(status, nullptr);
+                    });
+                  }
+                })
+            .callbackData(reply)
+            .build();
+    finishCpuSubmission(endpointRef_->endpoint_, req);
+    releases_.push_back(std::move(req));
+  } else {
     std::vector<std::shared_ptr<UcxCpuRowPayload>> pendingChunks;
     int64_t pendingBytes = 0;
 
@@ -613,13 +752,18 @@ void UcxCpuRowExchangeServer::sendData(
   for (const auto& f : multiState->frames) {
     metadataMsg.frameSizes.push_back(static_cast<WireDataSizeType>(f.len));
   }
-  metadataMsg.remainingBytes = {};
+  if (ready)
+    metadataMsg.remainingBytes = ready->encode(cookie_);
   metadataMsg.atEnd = false;
 
   auto [serializedMetadata, serMetaSize] = metadataMsg.serialize();
 
+  if (!ready) {
+    taggedInFlight_ = true;
+    awaitTaggedGrant(sequenceNumber, multiState);
+  }
   // Send metadata.
-  uint64_t metadataTag = getMetadataTag(partitionKeyHash_, sequenceNumber);
+  uint64_t metadataTag = cpuTag(getMetadataTag(sourceStream_, sequenceNumber));
   std::weak_ptr<UcxCpuRowExchangeServer> weakMeta = weak_from_this();
 
   auto metaCtx = std::make_shared<CpuRowMetaSendContext>();
@@ -656,20 +800,76 @@ void UcxCpuRowExchangeServer::sendData(
                             << "@" << raw->partitionKey_.taskId
                             << " Error in sendData metadata: "
                             << ucs_status_string(status) << " task: " << tid;
-                        raw->setState(ServerState::Done);
+                        raw->close();
                       }
                     });
               })
           .callbackData(metaCtx)
           .build();
+  finishCpuSubmission(endpointRef_->endpoint_, metaRequest);
   metaRequests_.push_back(std::move(metaRequest));
 
   setState(ServerState::WaitingForSendComplete);
-  uint64_t dataTagBase = getDataTag(partitionKeyHash_, sequenceNumber);
+  ++inFlightSends_;
+}
 
+void UcxCpuRowExchangeServer::awaitTaggedGrant(
+    uint32_t sequence,
+    std::shared_ptr<CpuRowMultiSendState> frames) {
+  auto grant = std::make_shared<uint8_t>(0);
+  auto once = std::make_shared<CpuRowCallbackOnce>();
+  auto request =
+      endpointRef_->endpoint_
+          ->tagRecvBuilder(
+              grant.get(),
+              sizeof(*grant),
+              ucxx::Tag{CpuTaggedGrant::tag(producerStream_, sequence)},
+              ucxx::TagMaskFull)
+          .pythonFuture(false)
+          .callbackFunction([weak = weak_from_this(),
+                             sequence,
+                             once,
+                             frames = std::move(frames)](
+                                ucs_status_t status,
+                                std::shared_ptr<void> arg) mutable {
+            if (!once->tryClaim())
+              return;
+            if (auto self = weak.lock()) {
+              self->enqueueStateEvent(
+                  self,
+                  [raw = self.get(),
+                   status,
+                   sequence,
+                   action = *std::static_pointer_cast<uint8_t>(arg),
+                   frames = std::move(frames)]() mutable {
+                    if (raw->closed_.load())
+                      return;
+                    VELOX_CHECK(
+                        status == UCS_OK, "Failed to receive CPU data grant");
+                    if (action == CpuTaggedGrant::kDiscard) {
+                      raw->sendComplete(UCS_OK, std::move(frames));
+                      return;
+                    }
+                    VELOX_CHECK(
+                        action == CpuTaggedGrant::kReceive,
+                        "Invalid CPU data grant");
+                    raw->sendTaggedFrames(sequence, std::move(frames));
+                  });
+            }
+          })
+          .callbackData(grant)
+          .build();
+  finishCpuSubmission(endpointRef_->endpoint_, request);
+  releases_.push_back(std::move(request));
+}
+
+void UcxCpuRowExchangeServer::sendTaggedFrames(
+    uint32_t sequenceNumber,
+    std::shared_ptr<CpuRowMultiSendState> multiState) {
+  const auto numFrames = multiState->frames.size();
+  const auto dataTagBase = cpuTag(getDataTag(sourceStream_, sequenceNumber));
   multiState->completion =
       std::make_unique<CpuRowFrameCompletionTracker>(numFrames);
-  ++inFlightSends_;
 
   std::weak_ptr<UcxCpuRowExchangeServer> weakData = weak_from_this();
   for (size_t frameIdx = 0; frameIdx < numFrames; ++frameIdx) {
@@ -715,6 +915,7 @@ void UcxCpuRowExchangeServer::sendData(
             })
             .callbackData(multiState)
             .build();
+    finishCpuSubmission(endpointRef_->endpoint_, req);
     dataRequests_.push_back(std::move(req));
   }
 }
@@ -724,16 +925,19 @@ void UcxCpuRowExchangeServer::sendFinalMetadata() {
     return;
   }
 
-  finalMetadataSent_ = true;
   const uint32_t sequenceNumber = sequenceNumber_++;
 
   UcxCpuRowMetadataMsg metadataMsg;
   metadataMsg.dataSizeBytes = 0;
-  metadataMsg.remainingBytes = {};
+  // Server shutdown or a cancelled producer is not a successful empty
+  // suffix. Only the receiver can decide to abandon unconsumed rows.
+  if (abortRequested_.load() && !peerAborted_) {
+    metadataMsg.remainingBytes = {1};
+  }
   metadataMsg.atEnd = true;
 
   auto [serializedMetadata, serMetaSize] = metadataMsg.serialize();
-  uint64_t metadataTag = getMetadataTag(partitionKeyHash_, sequenceNumber);
+  uint64_t metadataTag = cpuTag(getMetadataTag(sourceStream_, sequenceNumber));
 
   auto metaCtx = std::make_shared<CpuRowMetaSendContext>();
   metaCtx->metadata = serializedMetadata;
@@ -760,12 +964,17 @@ void UcxCpuRowExchangeServer::sendFinalMetadata() {
               })
           .callbackData(metaCtx)
           .build();
+  finishCpuSubmission(endpointRef_->endpoint_, metaRequest);
   metaRequests_.push_back(std::move(metaRequest));
 
+  finalMetadataSent_ = true;
   // The end marker has been handed to UCX and the request/context above keep
   // the metadata bytes alive until completion. Match the GPU UCX exchange
   // lifetime rule: producer output is consumed once the final marker is
   // published, not when the send completion callback eventually runs.
+  finishDestination();
+}
+void UcxCpuRowExchangeServer::finishDestination() {
   if (!outputQueue_) {
     // An accepted source can abort before READY reaches requestData(). Create
     // or recover the stable placeholder queue now so deleting this destination
@@ -817,11 +1026,14 @@ void UcxCpuRowExchangeServer::sendComplete(
   auto state = std::static_pointer_cast<CpuRowMultiSendState>(arg);
   VELOX_CHECK_GT(inFlightSends_, 0, "sendComplete without in-flight send");
   --inFlightSends_;
+  if (state)
+    taggedInFlight_ = false;
 
   if (status == UCS_OK) {
     // Completed UCXX requests are retained for the server lifetime, but their
     // captured send state must not keep payload buffers alive.
-    state->frames.clear();
+    if (state)
+      state->frames.clear();
 
     if (abortRequested_.load(std::memory_order_acquire)) {
       return;
@@ -834,7 +1046,7 @@ void UcxCpuRowExchangeServer::sendComplete(
   } else {
     LOG(ERROR) << "@" << partitionKey_.taskId
                << " Error in sendComplete: " << ucs_status_string(status);
-    setState(ServerState::Done);
+    close();
   }
 }
 

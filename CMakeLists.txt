@@ -163,11 +163,9 @@ option(
   OFF
 )
 option(VELOX_ENABLE_BENCHMARKS "Enable Velox top level benchmarks." OFF)
-option(
-  VELOX_ENABLE_UCX_EXCHANGE
-  "Build the experimental UCX exchange library. Requires UCX development libraries."
-  OFF
-)
+if(NOT VELOX_ENABLE_CUDF)
+  option(VELOX_ENABLE_UCX_EXCHANGE "Build the experimental UCX exchange library." OFF)
+endif()
 option(VELOX_ENABLE_BENCHMARKS_BASIC "Enable Velox basic benchmarks." OFF)
 option(VELOX_ENABLE_S3 "Build S3 Connector" OFF)
 option(VELOX_ENABLE_GCS "Build GCS Connector" OFF)
@@ -680,6 +678,12 @@ endif()
 
 if(VELOX_ENABLE_UCX_EXCHANGE AND NOT TARGET ucxx::ucxx)
   velox_set_source(ucxx)
+  # AUTO must not pick up an unpatched UCXX: Communicator needs the bounded
+  # progress and registerControlPre APIs. An explicit SYSTEM build can provide
+  # these itself. UCX (the C library) still comes from the system.
+  if(ucxx_SOURCE STREQUAL "AUTO")
+    set(ucxx_SOURCE "BUNDLED")
+  endif()
   velox_resolve_dependency(ucxx)
 endif()
 

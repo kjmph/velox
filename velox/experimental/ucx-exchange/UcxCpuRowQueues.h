@@ -30,6 +30,8 @@
 #include "velox/core/PlanNode.h"
 #include "velox/exec/OutputBuffer.h" // for the Stats structure
 #include "velox/exec/Task.h"
+#include "velox/experimental/ucx-exchange/CpuDirectPool.h"
+#include "velox/experimental/ucx-exchange/CpuReceiveWindow.h"
 
 /// CPU RowVector mirror of UcxQueues.h. Structure intentionally tracks
 /// the cudf version closely so future merging/templating is mechanical.
@@ -48,9 +50,13 @@ namespace facebook::velox::ucx_exchange {
 /// enqueue time.
 /// `numRows` is the row count of the original RowVector before serialization.
 struct UcxCpuRowPayload {
+  // Own the page for the lifetime of a non-owning IOBuf view. GET also
+  // retains it independently until RELEASE.
+  std::shared_ptr<CpuDirectPool::Page> directPage;
   std::unique_ptr<folly::IOBuf> data;
   int32_t numRows{0};
   int64_t numBytes{0};
+  std::shared_ptr<CpuReceiveWindow::Credit> receiveCredit;
 };
 
 /// Callback fired when data becomes available on a destination queue. A
@@ -120,7 +126,8 @@ class UcxCpuRowDestinationQueue {
   /// queue is empty OR the next entry is the end-of-stream marker
   /// (caller must consume the marker via the regular getData path).
   /// Caller must hold the parent UcxCpuRowOutputQueue's mutex.
-  std::shared_ptr<UcxCpuRowPayload> tryDequeueLocked();
+  std::shared_ptr<UcxCpuRowPayload> tryDequeueLocked(
+      int64_t maxBytes = INT64_MAX);
 
   /// Returns and clears the pending notify callback (if any), packaged
   /// alongside the data that should be passed to it.
@@ -159,13 +166,14 @@ class UcxCpuRowOutputQueue
   /// supports the case where a downstream getData() arrives before the
   /// producing task has registered. The queue manager creates a
   /// placeholder UcxCpuRowOutputQueue, stores the callback, and calls
-  /// initialize() once the source task starts.
+  /// initialize() once the source task starts. The manager must signal
+  /// alreadyConsumed after dropping its lock.
   bool initialize(
       std::shared_ptr<exec::Task> task,
       uint32_t numDestinations,
       uint32_t numDrivers,
-      core::PartitionedOutputNode::Kind kind =
-          core::PartitionedOutputNode::Kind::kPartitioned);
+      core::PartitionedOutputNode::Kind kind,
+      bool& alreadyConsumed);
 
   core::PartitionedOutputNode::Kind kind() const {
     return kind_;
@@ -204,7 +212,9 @@ class UcxCpuRowOutputQueue
   /// the server drains additional chunks via tryGetData() until either
   /// the bundle target is hit or the queue is empty. Does NOT register
   /// a notify callback when the queue is empty.
-  std::shared_ptr<UcxCpuRowPayload> tryGetData(int destination);
+  std::shared_ptr<UcxCpuRowPayload> tryGetData(
+      int destination,
+      int64_t maxBytes = INT64_MAX);
 
   /// Indicates that one driver finished producing. The queue closes
   /// once all drivers report and all queued data has drained.
@@ -242,11 +252,6 @@ class UcxCpuRowOutputQueue
   exec::OutputBuffer::Stats stats();
 
  private:
-  // Backpressure: UCX drains large bundles, so waking all producers at 90%
-  // leaves too little headroom and causes immediate re-blocking. Resume at
-  // half full to keep the pipe fed without a producer herd.
-  static constexpr int32_t kContinuePct = 50;
-
   /// Grows queues_ to numBuffers during construction or while holding mutex_.
   /// For broadcast output, each new destination receives all retained payloads
   /// before a possible end-of-stream marker.

@@ -34,6 +34,7 @@ void UcxCpuRowOutputQueueManager::initializeTask(
     int numDrivers,
     const std::string& /*transportOptions*/) {
   const auto& taskId = task->taskId();
+  bool alreadyConsumed = false;
   state_.withLock([&](auto& state) {
     // UCX tags do not carry a task generation. Even after requests are
     // canceled, an unmatched message from the old task can remain in the
@@ -48,13 +49,17 @@ void UcxCpuRowOutputQueueManager::initializeTask(
       state.queues[taskId] = std::make_shared<UcxCpuRowOutputQueue>(
           std::move(task), numDestinations, numDrivers, kind);
     } else {
-      if (!it->second->initialize(task, numDestinations, numDrivers, kind)) {
+      if (!it->second->initialize(
+              task, numDestinations, numDrivers, kind, alreadyConsumed)) {
         VELOX_FAIL(
             "Registering a UcxCpuRow output queue for pre-existing taskId {}",
             taskId);
       }
     }
   });
+  if (alreadyConsumed) {
+    task->setAllOutputConsumed();
+  }
 }
 
 bool UcxCpuRowOutputQueueManager::updateOutputBuffers(

@@ -13,6 +13,62 @@ workers from the separate adaptive and CPU/GPU output transport branches, or
 from older revisions, is unsupported. Restart the complete worker group when
 upgrading these research branches.
 
+## CPU row transport
+
+CPU handshake version 2 requires a coordinated worker restart. Each side
+allocates monotonically increasing stream IDs for its own receives, so late
+messages cannot match a later stream. Exhaustion fails closed rather than
+wrapping. The GPU wire format is unchanged.
+
+In CPU-only builds the listener negotiates receiver-driven GET for remote
+workers with distinct transport identities, peer error handling, a registered
+transmit arena and native RC lanes on both sides. The listener carries setup
+and terminal errors. A bounded set of UCXX progress threads owns the data
+connections, not one thread per peer. Same-host, TCP and unrecognized paths
+retain tagged payloads. A failed transfer after publication fails the stream;
+it is never replayed on another transport.
+
+A producer serializes directly into leased pages when possible. A READY
+record identifies a bundle of page ranges; the first includes the packed
+read key. The receiver reserves the actual byte count, posts reads and
+returns RELEASE only after completing all reads or discarding an unissued
+bundle. Delivery is in sequence order. The producer retains every lease
+until the matching RELEASE, including separate references for broadcast.
+Missing acknowledgements quarantine memory until teardown. Pool pressure,
+oversized pages and bundles containing unregistered pages use tagged data
+on the same ordered stream. No timeout authorizes page reuse.
+
+A tagged bundle forms a barrier between GETs. The receiver posts its frame
+receives and grants the transfer only after earlier reads complete. An
+aborting receiver can decline a parked bundle without allocating buffers.
+The sender waits for payload completion before publishing another bundle.
+A producer-side abort alone is not a successful end of stream.
+
+Use only among trusted workers. A remote read key covers the entire shared
+transmit arena, not an individual task. The stream identifier, consistency
+checks and range checks do not provide isolation between tenants. Reserve
+headroom for the process-wide pools outside Velox query accounting, and for
+per-context registration resources. The receive window is **per exchange
+queue**, not a process memory limit. It covers in-flight, reordered and queued
+bytes until dequeue; one oversized tagged page may proceed alone.
+
+Set these before starting all workers (sizes in MiB):
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `VELOX_UCX_CPU_PROGRESS_WORKERS` | 1 | 1–8 progress workers including the listener worker |
+| `VELOX_UCX_CPU_TX_MIB` | 256 | Shared transmit arena, 0 disables GET |
+| `VELOX_UCX_CPU_RX_MIB` | 256 | Shared receive pool, 0 uses per-frame allocations |
+| `VELOX_UCX_CPU_GET_DEPTH` | 4 | 1–16 outstanding bundles per stream; lower peer setting wins |
+| `VELOX_UCX_CPU_BUNDLE_TARGET_MIB` | 8 | 1–64, combine available pages without waiting |
+| `VELOX_UCX_CPU_RECEIVE_MIB` | 2048 | 64–65536, additional limit alongside queue watermarks |
+| `VELOX_UCX_CPU_RESUME_PCT` | 50 | 1–99, producer resume threshold as a percentage of the output limit |
+
+Nonzero pool sizes must be powers of two up to 65536. For a tagged-only
+control use zero TX and RX on all workers. Run the CPU direct, progress and
+output queue tests before testing across hosts. The software GET test uses
+two local UCXX workers and does not verify RC or bandwidth.
+
 ## Prerequisites
 
 The UCX exchange needs a system UCX built with CUDA support. On CentOS, `VELOX_ENABLE_CUDF=ON scripts/setup-centos-adapters.sh` installs UCX after CUDA, together with the other adapter dependencies. To install only CUDA and UCX, run `scripts/setup-centos-adapters.sh install_cuda install_ucx`.

@@ -19,6 +19,8 @@
 #include <vector>
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetFailure.h"
+#include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowExchangeServer.h"
@@ -32,32 +34,21 @@ struct ParsedCpuHandshake {
   HandshakeMsg handshake;
   std::string_view sourceWorkerAddress;
   uint32_t sourceHostIdHash{0};
+  uint8_t getDepth{0};
+  std::string_view dataAddress;
+  uint64_t cookie{0};
+  uint32_t sourceStream{0};
+  uint32_t sourceBootHash{0};
 };
 
 ParsedCpuHandshake parseCpuHandshake(ucxx::Buffer& buffer) {
   const auto bufferSize = buffer.getSize();
-  VELOX_CHECK_GE(
-      bufferSize,
-      sizeof(HandshakeMsg),
-      "CPU AMCallback: received buffer size ({}) is smaller than HandshakeMsg "
-      "({}).",
-      bufferSize,
-      sizeof(HandshakeMsg));
-
-  if (bufferSize < sizeof(CpuRowHandshakeHeader)) {
-    ParsedCpuHandshake parsed;
-    std::memcpy(&parsed.handshake, buffer.data(), sizeof(parsed.handshake));
-    return parsed;
-  }
-
+  VELOX_CHECK_GE(bufferSize, sizeof(CpuRowHandshakeHeader));
   CpuRowHandshakeHeader header;
   std::memcpy(&header, buffer.data(), sizeof(header));
-  if (header.magic != kCpuRowHandshakeMagic) {
-    ParsedCpuHandshake parsed;
-    std::memcpy(&parsed.handshake, buffer.data(), sizeof(parsed.handshake));
-    return parsed;
-  }
-
+  VELOX_CHECK_EQ(header.magic, kCpuRowHandshakeMagic);
+  VELOX_CHECK_NE(header.sourceStream, 0u);
+  VELOX_CHECK_LE(header.sourceWorkerAddressBytes, kMaxCpuRowWorkerAddressBytes);
   VELOX_CHECK_EQ(
       header.version,
       kCpuRowHandshakeVersion,
@@ -82,19 +73,41 @@ ParsedCpuHandshake parseCpuHandshake(ucxx::Buffer& buffer) {
       header.sourceWorkerAddressBytes,
       bufferSize - header.headerSize);
 
+  const size_t extraBytes = header.headerSize - sizeof(header);
+  const auto* extra =
+      reinterpret_cast<const char*>(buffer.data()) + sizeof(header);
+  uint8_t depth = 0;
+  uint64_t cookie = 0;
+  if (extraBytes && static_cast<uint8_t>(extra[0]) == kCpuDirectGetV1) {
+    VELOX_CHECK_GT(extraBytes, kCpuGetPrefix);
+    VELOX_CHECK_LE(extraBytes, kMaxCpuRowWorkerAddressBytes + kCpuGetPrefix);
+    depth = static_cast<uint8_t>(extra[1]);
+    std::memcpy(&cookie, extra + 2, sizeof(cookie));
+    VELOX_CHECK(cookie && depth && depth <= 16, "Invalid CPU GET handshake");
+  }
   const auto* address =
       reinterpret_cast<const char*>(buffer.data()) + header.headerSize;
   return {
       header.handshake,
       std::string_view(address, header.sourceWorkerAddressBytes),
-      header.sourceHostIdHash};
+      header.sourceHostIdHash,
+      depth,
+      depth
+          ? std::string_view(extra + kCpuGetPrefix, extraBytes - kCpuGetPrefix)
+          : std::string_view{},
+      cookie,
+      header.sourceStream,
+      header.sourceBootHash};
 }
 
 std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
     CpuRowHandshakeResponseStatus status,
     CpuRowDataEndpointMode dataEndpointMode,
     std::string_view serverWorkerAddress,
-    uint32_t serverHostIdHash) {
+    uint32_t serverHostIdHash,
+    uint8_t getDepth,
+    uint32_t producerStream,
+    uint32_t bootHash) {
   VELOX_CHECK_LE(
       serverWorkerAddress.size(),
       kMaxCpuRowWorkerAddressBytes,
@@ -105,7 +118,13 @@ std::shared_ptr<std::vector<uint8_t>> makeCpuHandshakeResponse(
   auto response = std::make_shared<std::vector<uint8_t>>(
       sizeof(CpuRowHandshakeResponseHeader) + serverWorkerAddress.size());
   CpuRowHandshakeResponseHeader header;
+  if (getDepth) {
+    header.reserved[0] = kCpuDirectGetV1;
+    header.reserved[1] = getDepth;
+  }
   header.status = status;
+  header.producerStream = producerStream;
+  header.serverBootHash = bootHash;
   header.dataEndpointMode = dataEndpointMode;
   header.serverWorkerAddressBytes =
       static_cast<uint32_t>(serverWorkerAddress.size());
@@ -194,18 +213,45 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
     }
   }
 
-  // READY-gate both endpoint modes. The source posts metadata receive zero
-  // before sending this ACK, which bounds producer progress to one committed
-  // bundle and makes a later abort drain deterministic.
-  const bool waitForDataEndpointAck = true;
-  auto exchangeServer = UcxCpuRowExchangeServer::create(
-      communicator, dataEpRef, key, waitForDataEndpointAck);
-  exchangeServer->postDataEndpointAckReceive();
-  exchangeServer->postAbortReceive();
+  // The request advertises GET support, not permission to read. Select it
+  // only for a different host with a native RC path and a valid registration.
+  uint8_t depth = 0;
+  if (communicator->isRemoteHost(parsedHandshake.sourceBootHash) && !sameHost &&
+      parsedHandshake.sourceHostIdHash && communicator->getHostIdHash() &&
+      parsedHandshake.getDepth && parsedHandshake.getDepth <= 16 &&
+      communicator->cpuGetArena(bootstrapEpRef->dataLane) &&
+      communicator->isNativeRc(bootstrapEpRef)) {
+    const auto lane = bootstrapEpRef->dataLane;
+    auto address = communicator->getWorkerAddress(lane);
+    auto data = address.empty() ? nullptr
+                                : communicator->createDataEndpoint(
+                                      parsedHandshake.dataAddress,
+                                      bootstrapEpRef->getPeerIp(),
+                                      lane,
+                                      true);
+    if (communicator->isNativeRc(data)) {
+      dataEpRef = std::move(data);
+      serverWorkerAddress = std::move(address);
+      dataEndpointMode = CpuRowDataEndpointMode::kRemoteWorkerAddress;
 
-  dataEpRef->addCommElem(exchangeServer);
+      depth = std::min<size_t>(
+          communicator->cpuSettings().depth, parsedHandshake.getDepth);
+    }
+  }
+  auto exchangeServer = UcxCpuRowExchangeServer::create(
+      communicator, dataEpRef, key, true, depth);
+  exchangeServer->setControl(
+      bootstrapEpRef, parsedHandshake.sourceStream, parsedHandshake.cookie);
+
   if (!communicator->registerCommElement(exchangeServer)) {
+    communicator->deferEndpointCleanup(bootstrapEpRef);
     return;
+  }
+  if (!dataEpRef->addCommElem(exchangeServer) ||
+      (bootstrapEpRef != dataEpRef &&
+       !bootstrapEpRef->addCommElem(exchangeServer))) {
+    exchangeServer->requestAbort();
+    VELOX_FAIL("CPU endpoint closed during handshake");
   }
   const auto admission =
       UcxCpuRowOutputQueueManager::getInstanceRef()->registerExchangeServer(
@@ -218,6 +264,7 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
     // exchanges. The inactive server is aborted independently.
     dataEndpointMode = CpuRowDataEndpointMode::kRejected;
     serverWorkerAddress.clear();
+    depth = 0;
   }
 
   auto response = makeCpuHandshakeResponse(
@@ -226,34 +273,47 @@ void UcxCpuRowAcceptor::cStyleAMCallback(
       serverWorkerAddress,
       responseStatus == CpuRowHandshakeResponseStatus::kAccepted
           ? communicator->getHostIdHash()
-          : 0);
+          : 0,
+      depth,
+      exchangeServer->producerStream(),
+      communicator->bootHash());
 
-  uint64_t responseTag = getHandshakeResponseTag(fnv1a_32(key.toString()));
+  uint64_t responseTag =
+      cpuTag(getHandshakeResponseTag(parsedHandshake.sourceStream));
   // Keep the control-plane response on the listener endpoint that received the
   // AM. If same-host data is selected, this response carries the server worker
   // address so the source can create the reciprocal data endpoint before
   // posting metadata receives.
   auto callbackOnce = std::make_shared<CpuRowCallbackOnce>();
-  bootstrapEpRef->endpoint_
-      ->tagSendBuilder(
-          response->data(), response->size(), ucxx::Tag{responseTag})
-      .pythonFuture(false)
-      .callbackFunction([response, callbackOnce, keyStr = key.toString()](
-                            ucs_status_t status,
-                            std::shared_ptr<void> /*arg*/) {
-        if (!callbackOnce->tryClaim()) {
-          LOG(WARNING)
-              << "Ignoring duplicate CPU HandshakeResponse send completion for "
-              << keyStr;
-          return;
-        }
-        if (status != UCS_OK) {
-          LOG(WARNING) << "Failed to send CPU HandshakeResponse to " << keyStr
-                       << ": " << ucs_status_string(status);
-        }
-      })
-      .callbackData(response)
-      .build();
+  auto send =
+      bootstrapEpRef->endpoint_
+          ->tagSendBuilder(
+              response->data(), response->size(), ucxx::Tag{responseTag})
+          .pythonFuture(false)
+          .callbackFunction([response,
+                             callbackOnce,
+                             keyStr = key.toString(),
+                             weak = std::weak_ptr<UcxCpuRowExchangeServer>(
+                                 exchangeServer)](
+                                ucs_status_t status,
+                                std::shared_ptr<void> /*arg*/) {
+            if (!callbackOnce->tryClaim()) {
+              LOG(WARNING)
+                  << "Ignoring duplicate CPU HandshakeResponse send completion for "
+                  << keyStr;
+              return;
+            }
+            if (status != UCS_OK) {
+              if (auto server = weak.lock()) {
+                server->notifyFailure();
+              }
+              LOG(WARNING) << "Failed to send CPU HandshakeResponse to "
+                           << keyStr << ": " << ucs_status_string(status);
+            }
+          })
+          .callbackData(response)
+          .build();
+  finishCpuSubmission(bootstrapEpRef->endpoint_, send);
 }
 
 } // namespace facebook::velox::ucx_exchange

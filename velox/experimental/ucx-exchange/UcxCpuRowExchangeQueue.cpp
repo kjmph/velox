@@ -39,6 +39,12 @@ void UcxCpuRowExchangeQueue::close() {
 void UcxCpuRowExchangeQueue::enqueueLocked(
     UcxCpuRowReceivedPtr&& data,
     std::vector<ContinuePromise>& promises) {
+  // An already queued completion can run after close or a sibling's
+  // error. Do not retain its byte credit when no consumer can drain it.
+  if (atEnd_) {
+    data.reset();
+    return;
+  }
   if (data == nullptr) {
     ++numCompleted_;
     auto completedPromises = checkCompleteLocked();

@@ -1,23 +1,16 @@
 diff --git a/cpp/include/ucxx/delayed_submission.h b/cpp/include/ucxx/delayed_submission.h
-index e745e7a..2e47ffa 100644
+index b1730b3739ecc53a8fb3990862f6bcd95d75e56d..214f24775c0f9b16054a3cbf9fc3c7480678f173 100644
 --- a/cpp/include/ucxx/delayed_submission.h
 +++ b/cpp/include/ucxx/delayed_submission.h
-@@ -1,11 +1,13 @@
- /**
-- * SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION & AFFILIATES.
-+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES.
-  * SPDX-License-Identifier: BSD-3-Clause
-  */
- #pragma once
- 
-+#include <algorithm>
+@@ -7,6 +7,7 @@
+ #include <algorithm>
  #include <deque>
  #include <functional>
 +#include <limits>
  #include <memory>
  #include <mutex>
  #include <optional>
-@@ -39,6 +41,12 @@ typedef std::function<void()> DelayedSubmissionCallbackType;
+@@ -40,6 +41,12 @@ typedef std::function<void()> DelayedSubmissionCallbackType;
   */
  typedef uint64_t ItemIdType;
  
@@ -30,7 +23,7 @@ index e745e7a..2e47ffa 100644
  /**
   * @brief Base type for a collection of delayed submissions.
   *
-@@ -138,17 +146,29 @@ class BaseDelayedSubmissionCollection {
+@@ -141,17 +148,29 @@ class BaseDelayedSubmissionCollection {
    /**
     * @brief Process all pending callbacks.
     *
@@ -64,7 +57,7 @@ index e745e7a..2e47ffa 100644
      }
  
      for (size_t i = 0; i < toProcess; ++i) {
-@@ -169,6 +189,19 @@ class BaseDelayedSubmissionCollection {
+@@ -174,6 +193,19 @@ class BaseDelayedSubmissionCollection {
        std::lock_guard<std::mutex> lock(_mutex);
        _processing = std::nullopt;
      }
@@ -84,7 +77,7 @@ index e745e7a..2e47ffa 100644
    }
  
    /**
-@@ -259,6 +292,8 @@ class GenericDelayedSubmissionCollection
+@@ -276,6 +308,8 @@ class GenericDelayedSubmissionCollection
   */
  class DelayedSubmissionCollection {
   private:
@@ -93,7 +86,7 @@ index e745e7a..2e47ffa 100644
    GenericDelayedSubmissionCollection _genericPre{
      "generic pre"};  ///< The collection of all known generic pre-progress operations.
    GenericDelayedSubmissionCollection _genericPost{
-@@ -290,16 +325,18 @@ class DelayedSubmissionCollection {
+@@ -307,16 +341,18 @@ class DelayedSubmissionCollection {
    /**
     * @brief Process pending delayed request submission and generic-pre callback operations.
     *
@@ -122,7 +115,7 @@ index e745e7a..2e47ffa 100644
     */
    void processPre();
  
-@@ -326,11 +363,25 @@ class DelayedSubmissionCollection {
+@@ -343,11 +379,25 @@ class DelayedSubmissionCollection {
     */
    void registerRequest(std::shared_ptr<Request> request, DelayedSubmissionCallbackType callback);
  
@@ -150,23 +143,24 @@ index e745e7a..2e47ffa 100644
     *
     * @param[in] callback  the callback that will be executed by `processPre()`.
     *
-@@ -363,6 +414,13 @@ class DelayedSubmissionCollection {
+@@ -386,6 +436,14 @@ class DelayedSubmissionCollection {
     */
-   void cancelGenericPre(ItemIdType id);
+   bool cancelGenericPre(ItemIdType id);
  
 +  /**
 +   * @brief Cancel a pending high-priority control callback.
 +   *
 +   * @param[in] id ID returned by `registerControlPre()`.
 +   */
-+  void cancelControlPre(ItemIdType id);
++  // Returns false if the callback has already run, as for cancelGenericPre.
++  bool cancelControlPre(ItemIdType id);
 +
    /**
     * @brief Cancel a generic callback scheduled for `processPost()` execution.
     *
 diff --git a/cpp/include/ucxx/utils/progress.h b/cpp/include/ucxx/utils/progress.h
 new file mode 100644
-index 0000000..88d2f37
+index 0000000000000000000000000000000000000000..88d2f37dc2e67014b4fcac3b1f449d626e5794e2
 --- /dev/null
 +++ b/cpp/include/ucxx/utils/progress.h
 @@ -0,0 +1,57 @@
@@ -228,7 +222,7 @@ index 0000000..88d2f37
 +
 +}  // namespace ucxx::utils
 diff --git a/cpp/include/ucxx/worker.h b/cpp/include/ucxx/worker.h
-index 37c1d3c..8215a9b 100644
+index abec92ab8794f47b12c9d762be96c04ed00917c6..22bf8b930e9ed0fd588890fd3d32e7a2af1ec41e 100644
 --- a/cpp/include/ucxx/worker.h
 +++ b/cpp/include/ucxx/worker.h
 @@ -144,13 +144,53 @@ class Worker : public Component {
@@ -328,17 +322,10 @@ index 37c1d3c..8215a9b 100644
     * If `period` is `0` this is a blocking call that only returns when the callback has been
     * executed and will always return `true`, and if `period` is a positive integer the time
 diff --git a/cpp/src/delayed_submission.cpp b/cpp/src/delayed_submission.cpp
-index 6d3c236..1e89df9 100644
+index e09b25c1a4644f02dbd687bc0ff0f2134bc11df2..40a52c2305bcb9871342feaf42c1628339fede4c 100644
 --- a/cpp/src/delayed_submission.cpp
 +++ b/cpp/src/delayed_submission.cpp
-@@ -1,5 +1,5 @@
- /**
-- * SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION & AFFILIATES.
-+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES.
-  * SPDX-License-Identifier: BSD-3-Clause
-  */
- #include <memory>
-@@ -69,7 +69,23 @@ bool DelayedSubmissionCollection::isDelayedRequestSubmissionEnabled() const
+@@ -73,7 +73,23 @@ bool DelayedSubmissionCollection::isDelayedRequestSubmissionEnabled() const
  
  void DelayedSubmissionCollection::processPre()
  {
@@ -363,7 +350,7 @@ index 6d3c236..1e89df9 100644
  
    _genericPre.process();
  }
-@@ -82,6 +98,11 @@ void DelayedSubmissionCollection::registerRequest(std::shared_ptr<Request> reque
+@@ -86,6 +102,11 @@ void DelayedSubmissionCollection::registerRequest(std::shared_ptr<Request> reque
    std::ignore = _requests.schedule({request, callback});
  }
  
@@ -375,20 +362,23 @@ index 6d3c236..1e89df9 100644
  ItemIdType DelayedSubmissionCollection::registerGenericPre(DelayedSubmissionCallbackType callback)
  {
    return _genericPre.schedule(callback);
-@@ -94,6 +115,8 @@ ItemIdType DelayedSubmissionCollection::registerGenericPost(DelayedSubmissionCal
+@@ -98,6 +119,11 @@ ItemIdType DelayedSubmissionCollection::registerGenericPost(DelayedSubmissionCal
  
- void DelayedSubmissionCollection::cancelGenericPre(ItemIdType id) { _genericPre.cancel(id); }
+ bool DelayedSubmissionCollection::cancelGenericPre(ItemIdType id) { return _genericPre.cancel(id); }
  
-+void DelayedSubmissionCollection::cancelControlPre(ItemIdType id) { _controlPre.cancel(id); }
++bool DelayedSubmissionCollection::cancelControlPre(ItemIdType id)
++{
++  return _controlPre.cancel(id);
++}
 +
- void DelayedSubmissionCollection::cancelGenericPost(ItemIdType id) { _genericPost.cancel(id); }
- 
- }  // namespace ucxx
+ bool DelayedSubmissionCollection::cancelGenericPost(ItemIdType id)
+ {
+   return _genericPost.cancel(id);
 diff --git a/cpp/src/endpoint.cpp b/cpp/src/endpoint.cpp
-index 056d4ca..e966b86 100644
+index a1da5856f8e036e4c42503a56a81b2d4631aaca0..91514a92cab896d07134761cd28eafde393197f9 100644
 --- a/cpp/src/endpoint.cpp
 +++ b/cpp/src/endpoint.cpp
-@@ -156,7 +156,7 @@ void Endpoint::create(ucp_ep_params_t* params)
+@@ -165,7 +165,7 @@ void Endpoint::create(ucp_ep_params_t* params)
  
      size_t maxAttempts = 3;
      for (uint64_t i = 0; i < maxAttempts; ++i) {
@@ -398,7 +388,7 @@ index 056d4ca..e966b86 100644
                status = ucp_ep_create(worker->getHandle(), params, &_handle);
              },
 diff --git a/cpp/src/worker.cpp b/cpp/src/worker.cpp
-index 94b6538..14094d5 100644
+index 4e6304d95be0a727f24272b250e5b59c166ce1ff..04a676f9ebb6458bead305c72a5514898bfef2a7 100644
 --- a/cpp/src/worker.cpp
 +++ b/cpp/src/worker.cpp
 @@ -6,6 +6,7 @@
@@ -417,7 +407,7 @@ index 94b6538..14094d5 100644
  #include <ucxx/utils/ucx.h>
  #include <ucxx/worker.h>
  
-@@ -304,19 +306,15 @@ bool Worker::waitProgress()
+@@ -336,19 +338,15 @@ bool Worker::waitProgress()
  
  bool Worker::progressOnce() { return ucp_worker_progress(_handle) != 0; }
  
@@ -442,16 +432,19 @@ index 94b6538..14094d5 100644
    bool progressScheduledCancel = false;
  
    {
-@@ -326,14 +324,37 @@ bool Worker::progress()
-     progressScheduledCancel =
+@@ -359,17 +357,40 @@ bool Worker::progress()
        _inflightRequestsToCancel != nullptr && _inflightRequestsToCancel->size() > 0;
    }
--  if (progressScheduledCancel) ret |= progressPending();
-+  if (progressScheduledCancel) ret |= progressPending(maxIterations);
+   if (progressScheduledCancel) {
+-    ret |= progressPending();
++    ret |= progressPending(maxIterations);
+   }
  
    // Requests that were not completed now must be canceled.
--  if (cancelInflightRequests(3000000000 /* 3s */, 3) > 0) ret |= progressPending();
-+  if (cancelInflightRequests(3000000000 /* 3s */, 3) > 0) ret |= progressPending(maxIterations);
+   if (cancelInflightRequests(3000000000 /* 3s */, 3) > 0) {
+-    ret |= progressPending();
++    ret |= progressPending(maxIterations);
+   }
  
    return ret;
  }
@@ -482,7 +475,7 @@ index 94b6538..14094d5 100644
  void Worker::registerDelayedSubmission(std::shared_ptr<Request> request,
                                         DelayedSubmissionCallbackType callback)
  {
-@@ -350,7 +371,7 @@ void Worker::registerDelayedSubmission(std::shared_ptr<Request> request,
+@@ -386,7 +407,7 @@ void Worker::registerDelayedSubmission(std::shared_ptr<Request> request,
    }
  }
  
@@ -491,7 +484,7 @@ index 94b6538..14094d5 100644
  {
    if (std::this_thread::get_id() == getProgressThreadId()) {
      /**
-@@ -367,7 +388,8 @@ bool Worker::registerGenericPre(DelayedSubmissionCallbackType callback, uint64_t
+@@ -403,7 +424,8 @@ bool Worker::registerGenericPre(DelayedSubmissionCallbackType callback, uint64_t
        callbackNotifier.set();
      };
  
@@ -501,21 +494,17 @@ index 94b6538..14094d5 100644
  
      /* Waking the progress event is needed here because the UCX request is
       * not dispatched immediately. Thus we must signal the progress task so
-@@ -384,7 +406,12 @@ bool Worker::registerGenericPre(DelayedSubmissionCallbackType callback, uint64_t
-       auto ret = callbackNotifier.wait(period, signalWorkerFunction);
- 
-       try {
--        if (!ret) _delayedSubmissionCollection->cancelGenericPre(id);
-+        if (!ret) {
-+          if (highPriority)
-+            _delayedSubmissionCollection->cancelControlPre(id);
-+          else
-+            _delayedSubmissionCollection->cancelGenericPre(id);
-+        }
+@@ -424,7 +446,8 @@ bool Worker::registerGenericPre(DelayedSubmissionCallbackType callback, uint64_t
+         // `callbackNotifier`) after `wait()` timed out, in which case it must be considered
+         // successful, otherwise the caller may wrongly retry an operation that already ran.
+         if (!ret) {
+-          ret = !_delayedSubmissionCollection->cancelGenericPre(id);
++          ret = highPriority ? !_delayedSubmissionCollection->cancelControlPre(id)
++                             : !_delayedSubmissionCollection->cancelGenericPre(id);
+         }
          return ret;
        } catch (const std::runtime_error& e) {
-         if (++retryCount % 10 == 0)
-@@ -397,6 +424,16 @@ bool Worker::registerGenericPre(DelayedSubmissionCallbackType callback, uint64_t
+@@ -439,6 +462,16 @@ bool Worker::registerGenericPre(DelayedSubmissionCallbackType callback, uint64_t
    }
  }
  
@@ -532,7 +521,7 @@ index 94b6538..14094d5 100644
  bool Worker::registerGenericPost(DelayedSubmissionCallbackType callback, uint64_t period)
  {
    if (std::this_thread::get_id() == getProgressThreadId()) {
-@@ -485,11 +522,13 @@ void Worker::startProgressThread(const bool pollingMode, const int epollTimeout)
+@@ -534,11 +567,13 @@ void Worker::startProgressThread(const bool pollingMode, const int epollTimeout)
    std::function<bool()> progressFunction;
    std::function<void()> signalWorkerFunction;
    if (pollingMode) {
@@ -548,31 +537,30 @@ index 94b6538..14094d5 100644
      signalWorkerFunction = [this]() { return this->signal(); };
    }
  
-@@ -554,7 +593,7 @@ size_t Worker::cancelInflightRequests(uint64_t period, uint64_t maxAttempts)
+@@ -604,7 +639,7 @@ size_t Worker::cancelInflightRequests(uint64_t period, uint64_t maxAttempts)
    if (std::this_thread::get_id() == getProgressThreadId()) {
      canceled = inflightRequestsToCancel->cancelAll();
-     for (uint64_t i = 0; i < maxAttempts && inflightRequestsToCancel->getCancelingSize() > 0; ++i)
+     for (uint64_t i = 0; i < maxAttempts && inflightRequestsToCancel->getCancelingSize() > 0; ++i) {
 -      progressPending();
 +      progressPending(utils::kDefaultProgressDrainMaxIterations);
+     }
    } else if (isProgressThreadRunning()) {
      bool cancelSuccess = false;
-     for (uint64_t i = 0; i < maxAttempts && !cancelSuccess; ++i) {
 diff --git a/cpp/tests/CMakeLists.txt b/cpp/tests/CMakeLists.txt
-index e81ed97..5f44b2c 100644
+index 6dd0f9578e9ddb11db6d6da51b15538cd9ffac0a..ca554a6d1c239a58756e9101d9a9f37d3fae791a 100644
 --- a/cpp/tests/CMakeLists.txt
 +++ b/cpp/tests/CMakeLists.txt
-@@ -53,7 +53,7 @@ endfunction()
- # ##################################################################################################
- # * ucxx tests ------------------------------------------------------------------------------------
- ConfigureTest(
--  UCXX_TEST buffer.cpp component_builders.cpp config.cpp context.cpp endpoint.cpp header.cpp
-+  UCXX_TEST buffer.cpp component_builders.cpp config.cpp context.cpp control_plane_fairness.cpp endpoint.cpp header.cpp
-   listener.cpp request.cpp request_builders.cpp rma.cpp utils.cpp worker.cpp
- )
- 
+@@ -59,6 +59,7 @@ ConfigureTest(
+   component_builders.cpp
+   config.cpp
+   context.cpp
++  control_plane_fairness.cpp
+   delayed_submission.cpp
+   endpoint.cpp
+   header.cpp
 diff --git a/cpp/tests/CONTROL_PLANE_FAIRNESS.md b/cpp/tests/CONTROL_PLANE_FAIRNESS.md
 new file mode 100644
-index 0000000..39022ba
+index 0000000000000000000000000000000000000000..39022ba7cef99467a09b44a5f4abf3e867db8a83
 --- /dev/null
 +++ b/cpp/tests/CONTROL_PLANE_FAIRNESS.md
 @@ -0,0 +1,167 @@
@@ -745,7 +733,7 @@ index 0000000..39022ba
 +modify NIC, firmware, routing, IBM Storage Scale, or Slurm state.
 diff --git a/cpp/tests/control_plane_fairness.cpp b/cpp/tests/control_plane_fairness.cpp
 new file mode 100644
-index 0000000..eacc817
+index 0000000000000000000000000000000000000000..b067aae14023fff93d44ae25e9fe41389f50128e
 --- /dev/null
 +++ b/cpp/tests/control_plane_fairness.cpp
 @@ -0,0 +1,759 @@
@@ -1061,7 +1049,7 @@ index 0000000..eacc817
 +  enqueueDelayedRequestBacklog(worker, requestCount, callbackDelay, requestsProcessed);
 +
 +  ProgressThreadStartGate startGate;
-+  worker->setProgressThreadStartCallback(ProgressThreadStartGate::callback, &startGate);
++  worker->setProgressThreadStartCallback([&startGate](std::shared_ptr<void>) { ProgressThreadStartGate::callback(&startGate); });
 +  worker->startProgressThread(true);
 +
 +  const bool progressThreadParked = startGate.waitUntilEntered(2s);
@@ -1245,7 +1233,7 @@ index 0000000..eacc817
 +  }
 +
 +  ProgressThreadStartGate startGate;
-+  worker->setProgressThreadStartCallback(ProgressThreadStartGate::callback, &startGate);
++  worker->setProgressThreadStartCallback([&startGate](std::shared_ptr<void>) { ProgressThreadStartGate::callback(&startGate); });
 +  worker->startProgressThread(true);
 +
 +  const bool progressThreadParked = startGate.waitUntilEntered(2s);
@@ -1510,7 +1498,7 @@ index 0000000..eacc817
 +}  // namespace
 diff --git a/cpp/tests/run_control_plane_fairness.sh b/cpp/tests/run_control_plane_fairness.sh
 new file mode 100755
-index 0000000..9e23f2d
+index 0000000000000000000000000000000000000000..9e23f2db0cd38873f3879aa071be297a7f87f41e
 --- /dev/null
 +++ b/cpp/tests/run_control_plane_fairness.sh
 @@ -0,0 +1,74 @@

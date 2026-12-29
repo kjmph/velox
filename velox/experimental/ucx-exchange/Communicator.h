@@ -16,6 +16,7 @@
 #pragma once
 
 #include <ucxx/api.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -30,9 +31,13 @@
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuProgress.h"
 #include "velox/experimental/ucx-exchange/WorkQueue.h"
 
 namespace facebook::velox::ucx_exchange {
+
+class CpuGetArena;
+class CpuDirectPool;
 
 struct HostPort {
   std::string hostname;
@@ -136,11 +141,23 @@ class Communicator {
 
   /// Returns this process' cached serialized UCX worker address, or an empty
   /// string when worker-address endpoints are unavailable.
-  [[nodiscard]] std::string getWorkerAddress() const;
+  [[nodiscard]] std::string getWorkerAddress(size_t lane = 0) const;
+  bool isNativeRc(const std::shared_ptr<EndpointRef>& endpoint) const;
+  std::shared_ptr<EndpointRef> createDataEndpoint(
+      std::string_view address,
+      std::string peerIp,
+      size_t lane,
+      bool remote);
 
   /// Returns a stable same-host transport identity hash. Equal non-zero values
   /// mean two Communicators are expected to share the host/namespace setup
   /// needed by UCX same-host transports; zero means unknown.
+  uint32_t bootHash() const {
+    return bootHash_;
+  }
+  bool isRemoteHost(uint32_t peerBootHash) const {
+    return bootHash_ && peerBootHash && bootHash_ != peerBootHash;
+  }
   [[nodiscard]] uint32_t getHostIdHash() const {
     return hostIdHash_;
   }
@@ -170,8 +187,23 @@ class Communicator {
   /// request cancellation for tag receives, and UCXX AM cancellation does not
   /// cancel the underlying wire operation.
   void deferTagReceiveCancellation(
-      std::vector<std::shared_ptr<ucxx::Request>> requests);
+      std::vector<std::shared_ptr<ucxx::Request>> requests,
+      size_t progressLane = 0);
 
+  const CpuExchangeSettings& cpuSettings() const {
+    return settings_;
+  }
+  void enableDirectSerialization();
+  std::shared_ptr<CpuDirectPool> cpuRxPool() const {
+    return lifecycle_.published() ? rxPool_ : nullptr;
+  }
+  std::shared_ptr<CpuGetArena> cpuGetArena(size_t index) const {
+    return lifecycle_.published() ? lanes_.at(index).arena : nullptr;
+  }
+
+  bool progressReady() const {
+    return lifecycle_.published() && lifecycle_.running();
+  }
   /// Returns true after run() has left its service loop and begun closing
   /// communication elements and draining request cancellation.
   bool isShutdownDraining() const {
@@ -215,6 +247,7 @@ class Communicator {
       ucp_ep_h handle);
 
  private:
+  void runImpl();
   Communicator() =
       default; // Private constructor to prevent direct instantiation
   // delete some methods to make the Communicator a singleton.
@@ -222,23 +255,37 @@ class Communicator {
   Communicator& operator=(const Communicator&) = delete; // Prevent assignment
 
   // Invoked when a client connects to the listener.
-  void listenerCallback(ucp_conn_request_h conn_request);
+  void listenerCallback(ucp_conn_request_h conn_request, size_t index);
 
   static std::once_flag onceFlag; // Flag for thread-safe initialization
   static std::shared_ptr<Communicator> instancePtr_;
 
-  std::shared_ptr<ucxx::Context> context_;
-  std::shared_ptr<ucxx::Worker> worker_;
-  std::shared_ptr<ucxx::Listener> listener_;
+  struct ProgressLane {
+    std::shared_ptr<ucxx::Context> context;
+    std::shared_ptr<CpuGetArena> arena;
+    std::shared_ptr<CpuGetArena> rxMapping;
+    std::shared_ptr<ucxx::Worker> worker;
+    std::shared_ptr<ucxx::Listener> listener;
+    // Immutable after startup. The close path may have relinquished its
+    // shared_ptr while a listener callback is still rejecting connections.
+    std::string listenerIp;
+    uint16_t listenerPort{0};
+  };
+
+  CpuExchangeSettings settings_{0, 0, 64UL << 20, 1, 2UL << 30};
+  std::shared_ptr<CpuDirectPool> txPool_, rxPool_;
+  CpuProgressLayout progressLayout_;
+  CpuProgressLifecycle lifecycle_;
+  // Fixed storage: listener and thread callbacks retain addresses of lanes.
+  std::array<ProgressLane, CpuProgressLayout::kMaxWorkers> lanes_;
   // The UCX worker address is immutable after worker creation. Cache it while
   // starting the communicator so every CPU exchange handshake does not have
   // to schedule another callback on the UCXX progress thread.
   mutable std::mutex workerAddressMutex_;
-  std::string workerAddress_;
+  std::array<std::string, CpuProgressLayout::kMaxWorkers> workerAddresses_;
+  std::atomic<uint64_t> nextOutbound_{0}, nextInbound_{0};
   uint16_t port_;
   std::string coordinatorURL_;
-  std::atomic<bool> running_{false};
-  std::atomic<bool> runStarted_{false};
   Acceptor acceptor_;
   ContinuePromise promise_{"Communicator::run"};
 
@@ -280,7 +327,7 @@ class Communicator {
   std::map<std::string, std::shared_ptr<EndpointRef>> workerAddressEndpoints_;
 
   // Signals the UCXX worker to wake up from blocking progress mode.
-  // Thread-safe. No-op if worker_ is null or if not in blocking progress mode.
+  // Thread-safe. No-op outside the published lifetime or in polling mode.
   void signalWorker();
 
   // A random unique identifier for this Communicator instance (process).
@@ -292,11 +339,14 @@ class Communicator {
   // all workers with the same host/namespace setup should have the same
   // hostIdHash_.
   uint32_t hostIdHash_{0};
+  uint32_t bootHash_{0};
 
   // Queue of endpoints that need cleanup, populated by callbacks.
   // UCX callbacks cannot block on endpoint cleanup or iterate communicator
   // state, so they defer cleanup to the main loop via this queue.
   WorkQueue<EndpointRef> deferredEndpointCleanup_;
+  // Dispatcher only. A timeout cannot revoke a live RMA key.
+  std::set<std::shared_ptr<EndpointRef>> quarantinedEndpoints_;
 
   // UCXX requests detached from a communication element before completion.
   // Held alive until isCompleted() returns true, ensuring callback state and
@@ -308,12 +358,12 @@ class Communicator {
   // cancellation callback is queued behind its requests on UCXX's delayed
   // request-submission FIFO. Shutdown closes this intake before crossing the
   // final progress barriers.
-  std::mutex requestCancellationIntakeMutex_;
-  bool requestCancellationIntakeClosed_{false};
   std::atomic<bool> shutdownDraining_{false};
 
   void sweepDeferredRequests();
   void drainRequestsForShutdown();
+  void drainEndpointCleanup();
+  void closeCpuEndpoints();
 
   // Primary-thread work dispatch.
   void drainWorkQueue();

@@ -379,6 +379,7 @@ void UcxOutputQueue::addDestinationQueuesLocked(
   size_t nextNotification = notifications.size();
   notifications.reserve(nextNotification + pendingQueues_.size());
   const bool deliver = !dataToBroadcast_.empty() || atEnd_;
+  size_t assignedArbitrary = 0;
   for (int i = static_cast<int>(queues_.size()); i < numBuffers; ++i) {
     const auto it = pendingQueues_.find(i);
     if (it != pendingQueues_.end() && !it->second) {
@@ -399,7 +400,16 @@ void UcxOutputQueue::addDestinationQueuesLocked(
     }
     // Prepare the possibly allocating remaining-bytes vector before
     // detaching the reader. Transfer its callback only at commit below.
-    if (deliver && it != pendingQueues_.end() && it->second->waitingForData()) {
+    const bool hasSharedPage = kind_ == Kind::kArbitrary &&
+        assignedArbitrary < arbitraryBuffer_.size();
+    if ((deliver || hasSharedPage) && it != pendingQueues_.end() &&
+        it->second->waitingForData()) {
+      if (hasSharedPage) {
+        // Stage the assignment without consuming the shared owner. The
+        // callback is detached only after all allocations have succeeded.
+        const auto& [payload, rows] = arbitraryBuffer_[assignedArbitrary++];
+        buffer->enqueueBack(payload, rows);
+      }
       auto data = buffer->getData(nullptr);
       auto& ready = notifications.emplace_back();
       ready.data = std::move(data.data);
@@ -420,7 +430,8 @@ void UcxOutputQueue::addDestinationQueuesLocked(
     auto it = pendingQueues_.find(static_cast<int>(queues_.size()));
     if (it != pendingQueues_.end()) {
       if (it->second && it->second->waitingForData()) {
-        if (deliver) {
+        // Shared pages go to the first waiting readers in publication order.
+        if (nextNotification < notifications.size()) {
           notifications[nextNotification++].callback =
               std::move(it->second->notify_);
         } else {
@@ -433,6 +444,9 @@ void UcxOutputQueue::addDestinationQueuesLocked(
     transferReservedBytes_.push_back(0);
     transferPromises_.emplace_back();
     transferWindowBytes_.push_back(0);
+  }
+  for (size_t i = 0; i < assignedArbitrary; ++i) {
+    arbitraryBuffer_.pop_front();
   }
   queuedBytes_ = committedQueuedBytes;
   queuedPackedColumns_ = committedQueuedPackedColumns;
@@ -963,7 +977,6 @@ void UcxOutputQueue::releaseInFlightBytes(
 }
 
 void UcxOutputQueue::getData(int destination, UcxDataAvailableCallback notify) {
-  VELOX_CHECK_GE(destination, 0);
   UcxDestinationQueue::Data data;
   std::vector<ContinuePromise> promises;
   {
@@ -1002,6 +1015,7 @@ void UcxOutputQueue::getData(int destination, UcxDataAvailableCallback notify) {
     // A null queue means deleteResults() has already removed this destination.
     if (queue) {
       if (kind_ == core::PartitionedOutputNode::Kind::kArbitrary &&
+          static_cast<size_t>(destination) < queues_.size() &&
           !arbitraryBuffer_.empty()) {
         // Keep the shared owner until the destination's enqueue commits.
         const auto& [payload, numRows] = arbitraryBuffer_.front();

@@ -32,6 +32,8 @@
 /// queue and ships them to a UcxCpuRowExchangeSource via UCX.
 
 namespace facebook::velox::ucx_exchange {
+class CpuGetFailure;
+struct CpuRowMultiSendState;
 
 class UcxCpuRowExchangeServer
     : public CommElement,
@@ -60,10 +62,22 @@ class UcxCpuRowExchangeServer
       const std::shared_ptr<Communicator> communicator,
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
-      bool waitForDataEndpointAck = false);
+      bool waitForDataEndpointAck = false,
+      uint8_t getDepth = 0);
 
   void process() override;
 
+  void setControl(
+      std::shared_ptr<EndpointRef> bootstrap,
+      uint32_t sourceStream,
+      uint64_t cookie) {
+    bootstrap_ = std::move(bootstrap);
+    sourceStream_ = sourceStream;
+    cookie_ = cookie;
+  }
+  uint32_t producerStream() const {
+    return producerStream_;
+  }
   void close() override;
 
   bool supportsCommunicatorShutdownDrain() const override {
@@ -74,6 +88,8 @@ class UcxCpuRowExchangeServer
     requestAbort();
   }
 
+  // Schedule terminal cleanup on the communicator, never on UCX progress.
+  void notifyFailure();
   void requestAbort() override;
 
   bool activate() override;
@@ -88,14 +104,12 @@ class UcxCpuRowExchangeServer
     return partitionKey_;
   }
 
-  /// Posts the data-endpoint ACK receive before the handshake response is sent.
-  void postDataEndpointAckReceive();
-
-  /// Posts the per-partition abort receive before admission. A closing source
-  /// can therefore stop this server without closing the shared peer endpoint.
-  void postAbortReceive();
-
  private:
+  // Post only after admission, before the handshake response. A rejected
+  // server must never consume a live stream's ACK, abort or error.
+  void postDataEndpointAckReceive();
+  void postAbortReceive();
+  void finishDestination();
   enum class AdmissionState : uint8_t {
     Pending,
     Accepted,
@@ -106,12 +120,20 @@ class UcxCpuRowExchangeServer
       const std::shared_ptr<Communicator> communicator,
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
-      bool waitForDataEndpointAck);
+      bool waitForDataEndpointAck,
+      uint8_t getDepth);
 
   std::shared_ptr<UcxCpuRowExchangeServer> getSelfPtr();
 
   /// Sends metadata then payload bytes for one chunk to the source.
   void sendData(std::shared_ptr<UcxCpuRowPayload> firstChunk);
+
+  void awaitTaggedGrant(
+      uint32_t sequence,
+      std::shared_ptr<CpuRowMultiSendState> frames);
+  void sendTaggedFrames(
+      uint32_t sequence,
+      std::shared_ptr<CpuRowMultiSendState> frames);
 
   /// Pulls producer queue data while the bounded UCX send window has room.
   void fillSendWindow();
@@ -137,8 +159,8 @@ class UcxCpuRowExchangeServer
   /// UCX completion handler for the per-partition abort request.
   void onAbortRequest(ucs_status_t status, std::shared_ptr<void> arg);
 
-  /// Stops new queue pulls, drains the one send window, and publishes the
-  /// sequenced final metadata marker before closing.
+  /// Stops new queue pulls, drains the negotiated send window, and publishes
+  /// the sequenced final metadata marker before closing.
   void processAbort();
 
   void maybeFinish();
@@ -151,9 +173,8 @@ class UcxCpuRowExchangeServer
   }
 
   const PartitionKey partitionKey_;
-  // Hash of the partition-key string, used to derive UCX message tags.
-  // See UcxExchangeProtocol.h for the tag layout.
-  const uint32_t partitionKeyHash_;
+  const uint32_t producerStream_;
+  uint32_t sourceStream_{0};
 
   std::atomic<ServerState> state_;
   std::atomic<bool> closed_{false};
@@ -165,8 +186,16 @@ class UcxCpuRowExchangeServer
   uint32_t inFlightSends_{0};
   bool waitingForData_{false};
   bool waitForDataEndpointAck_{false};
+  uint8_t getDepth_;
+  std::shared_ptr<EndpointRef> bootstrap_;
+  uint64_t cookie_{0};
+  bool sentKey_{false};
+  std::shared_ptr<CpuGetFailure> failure_;
+  std::vector<std::shared_ptr<ucxx::Request>> releases_;
   bool dataEndpointAckReceived_{false};
   bool hasPendingData_{false};
+  bool peerAborted_{false};
+  bool taggedInFlight_{false};
   bool finalMetadataSent_{false};
   bool finalMetadataCompleted_{false};
 

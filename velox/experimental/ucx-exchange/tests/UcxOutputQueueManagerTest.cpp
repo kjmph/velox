@@ -166,6 +166,18 @@ class UcxOutputQueueManagerTest : public testing::Test {
     EXPECT_FALSE(receivedEndMarker) << "for destination " << destination;
   }
 
+  UcxDataAvailableCallback receiveData(int destination, bool& receivedData) {
+    receivedData = false;
+    return [destination, &receivedData](
+               std::shared_ptr<cudf::packed_columns> data,
+               vector_size_t /*numRows*/,
+               std::vector<int64_t> /*remainingBytes*/) {
+      EXPECT_FALSE(receivedData) << "for destination " << destination;
+      EXPECT_TRUE(data != nullptr) << "for destination " << destination;
+      receivedData = true;
+    };
+  }
+
   void registerForData(
       std::string_view taskId,
       int destination,
@@ -864,8 +876,8 @@ TEST_F(UcxOutputQueueManagerTest, pendingReadersBeforeInitialization) {
        {core::PartitionedOutputNode::Kind::kPartitioned,
         core::PartitionedOutputNode::Kind::kBroadcast}) {
     SCOPED_TRACE(kind);
-    const std::string taskId = "pendingBeforeInit";
-    queueManager_->removeTask(taskId);
+    const std::string taskId =
+        fmt::format("pendingBeforeInit.{}", static_cast<int>(kind));
     bool receivedEnd{false};
     queueManager_->getData(taskId, 3, receiveEndMarker(3, receivedEnd));
     EXPECT_FALSE(receivedEnd);
@@ -883,7 +895,7 @@ TEST_F(UcxOutputQueueManagerTest, pendingReadersBeforeInitialization) {
           ++endCount;
         });
     EXPECT_FALSE(queueManager_->isFinished(taskId));
-    initializeTask(taskId, 1, 1, false, kind);
+    initializeTask(taskId, 1, 1, kind);
     EXPECT_EQ(
         endCount,
         kind == core::PartitionedOutputNode::Kind::kPartitioned ? 1 : 0);
@@ -973,7 +985,6 @@ TEST_F(UcxOutputQueueManagerTest, mockProducersWaitOverCapacity) {
       taskId,
       numPartitions,
       numDrivers,
-      true,
       core::PartitionedOutputNode::Kind::kPartitioned,
       capacity);
 
@@ -1079,7 +1090,6 @@ TEST_F(UcxOutputQueueManagerTest, mockProducersStopOverCapacity) {
       taskId,
       numPartitions,
       numDrivers,
-      true,
       core::PartitionedOutputNode::Kind::kPartitioned,
       capacity);
 
@@ -1157,7 +1167,7 @@ TEST_F(UcxOutputQueueManagerTest, callbackFiredOnTerminateAfterInit) {
 TEST_F(UcxOutputQueueManagerTest, terminateUnpublishedReader) {
   const std::string taskId = "terminatedPendingReader";
   auto task = initializeTask(
-      taskId, 1, 1, true, core::PartitionedOutputNode::Kind::kBroadcast);
+      taskId, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
   auto queue = std::make_shared<UcxOutputQueue>(
       task, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
   int endCount{0};
@@ -1297,9 +1307,10 @@ TEST_F(UcxOutputQueueManagerTest, broadcastReaderArrivesBeforeBufferUpdate) {
   for (bool hasData : {false, true}) {
     for (bool atEnd : {false, true}) {
       SCOPED_TRACE(fmt::format("hasData={} atEnd={}", hasData, atEnd));
-      const std::string taskId = "broadcastPendingReader";
+      const std::string taskId =
+          fmt::format("broadcastPendingReader.{}.{}", hasData, atEnd);
       initializeTask(
-          taskId, 1, 1, true, core::PartitionedOutputNode::Kind::kBroadcast);
+          taskId, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
       if (hasData) {
         enqueue(taskId, 0, 10);
       }
@@ -1351,10 +1362,10 @@ TEST_F(UcxOutputQueueManagerTest, broadcastReaderArrivesBeforeBufferUpdate) {
 TEST_F(UcxOutputQueueManagerTest, broadcastLargeDestinationBothArrivalOrders) {
   for (bool readerFirst : {false, true}) {
     SCOPED_TRACE(readerFirst);
-    const std::string taskId = "broadcastLargeDestination";
+    const std::string taskId =
+        fmt::format("broadcastLargeDestination.{}", readerFirst);
     constexpr int kDestination = 4096;
-    initializeTask(
-        taskId, 1, 1, true, core::PartitionedOutputNode::Kind::kBroadcast);
+    initializeTask(taskId, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
     enqueue(taskId, 0, 10);
     noMoreData(taskId);
     bool receivedData{false};
@@ -1383,8 +1394,7 @@ TEST_F(UcxOutputQueueManagerTest, broadcastLargeDestinationBothArrivalOrders) {
 
 TEST_F(UcxOutputQueueManagerTest, deleteUnpublishedReader) {
   const std::string taskId = "deletedPendingReader";
-  initializeTask(
-      taskId, 1, 1, true, core::PartitionedOutputNode::Kind::kBroadcast);
+  initializeTask(taskId, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
   enqueue(taskId, 0, 10);
   bool receivedEnd{false};
   queueManager_->getData(taskId, 1, receiveEndMarker(1, receivedEnd));
@@ -1405,8 +1415,7 @@ TEST_F(UcxOutputQueueManagerTest, deleteUnpublishedReader) {
 
 TEST_F(UcxOutputQueueManagerTest, deleteUnpublishedDestinationBeforeGetData) {
   const std::string taskId = "deletedUnpublishedDestination";
-  initializeTask(
-      taskId, 1, 1, true, core::PartitionedOutputNode::Kind::kBroadcast);
+  initializeTask(taskId, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
   enqueue(taskId, 0, 10);
   const auto pageBytes = queueManager_->stats(taskId)->bufferedBytes;
   queueManager_->deleteResults(taskId, -1);
@@ -1454,8 +1463,7 @@ TEST_F(UcxOutputQueueManagerTest, broadcastNotFinishedWithoutNoMoreQueues) {
 
 TEST_F(UcxOutputQueueManagerTest, broadcastEndsReaderAfterFinalBuffers) {
   const std::string taskId = "broadcastReaderAfterFinalBuffers";
-  initializeTask(
-      taskId, 1, 1, true, core::PartitionedOutputNode::Kind::kBroadcast);
+  initializeTask(taskId, 1, 1, core::PartitionedOutputNode::Kind::kBroadcast);
   queueManager_->updateOutputBuffers(taskId, 1, true);
   bool receivedEnd{false};
   queueManager_->getData(taskId, 1, receiveEndMarker(1, receivedEnd));
@@ -1481,7 +1489,6 @@ TEST_F(UcxOutputQueueManagerTest, unpublishedReadersDoNotAmplifyBackpressure) {
       taskId,
       1,
       1,
-      true,
       core::PartitionedOutputNode::Kind::kBroadcast,
       pageBytes * 2);
   int endCount{0};
@@ -2284,7 +2291,15 @@ TEST_F(UcxOutputQueueManagerTest, maximumConfiguredCapacityDoesNotOverflow) {
       kMaximumCapacity);
   auto placeholder = std::make_shared<UcxOutputQueue>(nullptr, 1, 0);
   bool initialized = false;
-  EXPECT_NO_THROW(initialized = placeholder->initialize(initializedTask, 1, 1));
+  std::vector<UcxDataAvailable> notifications;
+  EXPECT_NO_THROW(
+      initialized = placeholder->initialize(
+          initializedTask,
+          1,
+          1,
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          notifications));
+  EXPECT_TRUE(notifications.empty());
   EXPECT_TRUE(initialized);
   EXPECT_EQ(placeholder->getUtilization(), 0.0);
 }
@@ -2460,6 +2475,42 @@ TEST_F(UcxOutputQueueManagerTest, arbitraryPreservesRowsAndTransferAccounting) {
   noMoreData(taskId);
   fetchEndMarker(taskId, 0);
   fetchEndMarker(taskId, 1);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  queueManager_->removeTask(taskId);
+}
+
+TEST_F(UcxOutputQueueManagerTest, arbitraryWaitsForReaderPublication) {
+  const std::string taskId = "arbitrary.pending";
+  initializeTask(taskId, 1, 1, core::PartitionedOutputNode::Kind::kArbitrary);
+  std::vector<vector_size_t> rows;
+  auto read = [&](int dest) {
+    queueManager_->getDataWithQueue(
+        taskId,
+        dest,
+        [&, dest](
+            std::shared_ptr<UcxOutputQueue> queue,
+            std::shared_ptr<cudf::packed_columns> data,
+            vector_size_t size,
+            std::vector<int64_t>) {
+          ASSERT_NE(data, nullptr);
+          rows.push_back(size);
+          queue->releaseInFlightBytes(dest, data->gpu_data->size(), 1);
+        });
+  };
+  read(1);
+  queueManager_->enqueue(taskId, 0, makeZeroColumnPackedColumns(), 17);
+  read(2);
+  EXPECT_TRUE(rows.empty());
+  EXPECT_EQ(queueManager_->stats(taskId)->bufferedPages, 1);
+  queueManager_->updateOutputBuffers(taskId, 3, true);
+  EXPECT_EQ(rows, std::vector<vector_size_t>{17});
+  queueManager_->enqueue(taskId, 0, makeZeroColumnPackedColumns(), 23);
+  EXPECT_EQ(rows, (std::vector<vector_size_t>{17, 23}));
+  EXPECT_EQ(queueManager_->stats(taskId)->bufferedPages, 0);
+  noMoreData(taskId);
+  for (int dest = 0; dest < 3; ++dest) {
+    fetchEndMarker(taskId, dest);
+  }
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   queueManager_->removeTask(taskId);
 }

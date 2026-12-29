@@ -579,10 +579,6 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   int64_t fullTransferRetainedLimit_{0};
   bool fullTransferCongested_{false};
 
-  // Set when terminate() has cancelled all outstanding reservations. Late
-  // cancellation cleanup becomes a no-op instead of looking like underflow.
-  bool terminated_{false};
-
   // Payloads still resident in destination queues.
   int64_t queuedBytes_{0};
   int64_t queuedPackedColumns_{0};

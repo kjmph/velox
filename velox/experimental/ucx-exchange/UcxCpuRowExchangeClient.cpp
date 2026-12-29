@@ -101,6 +101,8 @@ UcxCpuRowReceivedPtr UcxCpuRowExchangeClient::next(
         UcxCpuRowExchangeSource::backpressureLowWaterMark());
   }
 
+  if (data)
+    data->receiveCredit.reset();
   for (auto& resume : sourcesToResume) {
     resume();
   }

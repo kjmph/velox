@@ -99,12 +99,15 @@ class UcxCpuRowExchangeQueue {
     numSources_++;
   }
 
+  const std::shared_ptr<CpuReceiveWindow> window =
+      std::make_shared<CpuReceiveWindow>();
   void noMoreSources();
 
   void close();
 
  private:
   std::vector<ContinuePromise> closeLocked() {
+    atEnd_ = true;
     queue_.clear();
     backpressuredSources_.clear();
     return clearAllPromisesLocked();

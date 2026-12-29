@@ -232,23 +232,31 @@ class UcxCpuRowMergeExchangeSource : public exec::MergeSource {
 };
 
 void ensureCommunicatorStarted() {
+  static std::exception_ptr failure;
   std::call_once(communicatorStartedFlag, []() {
-    const auto& cfg = cpuUcxConfig();
-    LOG(INFO) << "[CPU-UCX] Starting Communicator on port " << cfg.port;
-    // coordinatorURL is currently dead state in Communicator (unused).
-    ContinueFuture readyFuture;
-    auto comm = Communicator::initAndGet(cfg.port, "", &readyFuture);
-    if (!comm) {
-      LOG(ERROR) << "[CPU-UCX] Communicator::initAndGet failed";
-      return;
+    try {
+      const auto& cfg = cpuUcxConfig();
+      LOG(INFO) << "[CPU-UCX] Starting Communicator on port " << cfg.port;
+      // coordinatorURL is currently dead state in Communicator (unused).
+      ContinueFuture readyFuture;
+      auto comm = Communicator::initAndGet(cfg.port, "", &readyFuture);
+      VELOX_CHECK_NOT_NULL(comm);
+      if (readyFuture.valid()) {
+        std::thread([c = comm]() { c->run(); }).detach();
+        std::move(readyFuture).get();
+      }
+      VELOX_CHECK(comm->progressReady(), "CPU UCX communicator did not start");
+      communicatorReady.store(true, std::memory_order_release);
+      LOG(INFO) << "[CPU-UCX] Communicator ready on port " << cfg.port;
+    } catch (...) {
+      failure = std::current_exception();
     }
-    std::thread([c = comm]() { c->run(); }).detach();
-    if (readyFuture.valid()) {
-      std::move(readyFuture).wait();
-    }
-    communicatorReady.store(true, std::memory_order_release);
-    LOG(INFO) << "[CPU-UCX] Communicator ready on port " << cfg.port;
   });
+  if (failure)
+    std::rethrow_exception(failure);
+  VELOX_CHECK(
+      Communicator::getInstance()->progressReady(),
+      "CPU UCX communicator stopped");
 }
 
 void registerCpuUcxExchangeTransport() {

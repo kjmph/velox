@@ -16,6 +16,7 @@
 #pragma once
 
 #include <ucxx/api.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -34,8 +35,12 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
  public:
   EndpointRef(
       const std::shared_ptr<ucxx::Endpoint> endpoint,
-      std::string peerIp = "")
-      : endpoint_{endpoint}, peerIp_{std::move(peerIp)}, communicators_{} {}
+      std::string peerIp = "",
+      size_t lane = 0)
+      : endpoint_{endpoint},
+        progressLane{lane},
+        peerIp_{std::move(peerIp)},
+        communicators_{} {}
 
   /// @brief Static method that is called when the underlying UCXX system closes
   /// the endpoint. In this case, all communication elements are informed that
@@ -74,6 +79,14 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
   }
 
   const std::shared_ptr<ucxx::Endpoint> endpoint_;
+  const size_t progressLane;
+  // A UCXX endpoint may be explicitly closed while shared_ptrs still exist.
+  // The last GET completion must destroy its key before this close.
+  const std::shared_ptr<std::atomic<size_t>> liveKeys =
+      std::make_shared<std::atomic<size_t>>(0);
+  // Set once on the bootstrap endpoint before publication. Remote CPU
+  // streams reuse this lane; local peers retain the SHM address on lane 0.
+  size_t dataLane{0};
 
  private:
   /// The peer's actual IP address extracted from the connection request.
@@ -85,6 +98,7 @@ class EndpointRef : public std::enable_shared_from_this<EndpointRef> {
       std::weak_ptr<CommElement>,
       std::owner_less<std::weak_ptr<CommElement>>>
       communicators_;
+  bool drained_{false};
   std::mutex commMutex_; // Protects communicators_
 };
 } // namespace facebook::velox::ucx_exchange

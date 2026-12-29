@@ -40,6 +40,9 @@ bool EndpointRef::addCommElem(std::shared_ptr<CommElement> commElem) {
     return false; // nothing to do, no commElem.
   }
   std::lock_guard<std::mutex> lock(commMutex_);
+  if (drained_) {
+    return false;
+  }
   cleanup();
   auto ret = communicators_.insert(commElem);
   return ret.second;
@@ -66,6 +69,7 @@ void EndpointRef::closeAndDrainCommunicators() {
       localCopy;
   {
     std::lock_guard<std::mutex> lock(commMutex_);
+    drained_ = true;
     localCopy.swap(communicators_);
   }
 

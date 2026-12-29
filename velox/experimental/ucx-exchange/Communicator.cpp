@@ -37,6 +37,7 @@
 #include "UcxExchangeModules.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/CpuGetArena.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxCpuRowAcceptor.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -46,6 +47,7 @@
 #include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
 #endif
 
+#include <folly/ScopeGuard.h>
 #include <folly/String.h>
 #include <glog/logging.h>
 
@@ -122,7 +124,7 @@ void logUnexpectedSameHostTransport(
   }
 
   constexpr unsigned kMaxTransports = 16;
-  std::array<ucp_transport_entry_t, kMaxTransports> entries;
+  std::array<ucp_transport_entry_t, kMaxTransports> entries{};
   ucp_ep_attr_t attrs{};
   attrs.field_mask = UCP_EP_ATTR_FIELD_TRANSPORTS;
   attrs.transports.entries = entries.data();
@@ -138,6 +140,9 @@ void logUnexpectedSameHostTransport(
 
   bool hasSharedMemory = false;
   std::vector<std::string> transports;
+  if (attrs.transports.num_entries > entries.size()) {
+    return;
+  }
   transports.reserve(attrs.transports.num_entries);
   for (unsigned i = 0; i < attrs.transports.num_entries; ++i) {
     const char* transport = entries[i].transport_name;
@@ -178,7 +183,7 @@ struct UcxConfigView {
     return cudf_velox::CudfConfig::getInstance().exchangeLogLevel;
   }
   static bool ucxxBlockingPolling() {
-    return cudf_velox::CudfConfig::getInstance().ucxxBlockingPolling;
+    return cudf_velox::CudfConfig::getInstance().ucxxBlockingProgress;
   }
   static bool ucxxErrorHandling() {
     return cudf_velox::CudfConfig::getInstance().ucxxErrorHandling;
@@ -258,7 +263,13 @@ std::shared_ptr<Communicator> Communicator::initAndGet(
     return nullptr;
   }
   std::call_once(onceFlag, [&] {
+#ifndef VELOX_ENABLE_CUDF
+    const auto layout = CpuProgressLayout::fromEnvironment();
+#endif
     instancePtr_ = std::shared_ptr<Communicator>(new Communicator());
+#ifndef VELOX_ENABLE_CUDF
+    instancePtr_->progressLayout_ = layout;
+#endif
     instancePtr_->port_ = port;
     instancePtr_->coordinatorURL_ = coordinatorURL;
     // Generate a random unique worker ID for same-process detection.
@@ -270,6 +281,11 @@ std::shared_ptr<Communicator> Communicator::initAndGet(
     instancePtr_->workerId_ = dist(gen);
     LOG(INFO) << "Communicator workerId=" << instancePtr_->workerId_;
     instancePtr_->hostIdHash_ = getLocalHostIdHash();
+    std::ifstream boot("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    if (boot >> id && !id.empty()) {
+      instancePtr_->bootHash_ = fnv1a_32(id);
+    }
     LOG(INFO) << "Communicator hostIdHash=" << instancePtr_->hostIdHash_;
     auto logLevel = UcxConfigView::exchangeLogLevel();
     LOG(INFO) << "ucx-exchange VLOG level set to " << logLevel;
@@ -299,12 +315,9 @@ std::shared_ptr<Communicator> Communicator::getInstance() {
 }
 
 Communicator::~Communicator() {
-  listener_.reset();
-  // Note: worker_->flush() was removed - it only applies to RMA (Remote Memory
-  // Access) operations like ucp_put/ucp_get, which this code doesn't use.
-  // This code only uses tag send/recv and active messages.
-  worker_.reset();
-  context_.reset();
+  for (auto& lane : lanes_) {
+    lane.listener.reset();
+  }
   VLOG(3) << "Communicator destructed";
 }
 
@@ -312,18 +325,47 @@ Communicator::~Communicator() {
 /// The thread that calls run owns communicator state dispatch. UCX worker
 /// progress is owned by the dedicated progress thread started by run().
 void Communicator::run() {
-  bool expected = false;
-  if (!runStarted_.compare_exchange_strong(
-          expected, true, std::memory_order_acq_rel)) {
+  if (!lifecycle_.begin()) {
     return;
   }
+#ifdef VELOX_ENABLE_CUDF
+  runImpl();
+#else
+  try {
+    runImpl();
+  } catch (...) {
+    if (promise_.isFulfilled()) {
+      lifecycle_.stop();
+      LOG(ERROR) << "UCX failed after startup: "
+                 << folly::exceptionStr(std::current_exception());
+      return;
+    }
+    // run() executes in a detached thread. Never leave the caller waiting
+    // or advertise a partial start (e.g. later listener already in use).
+    lifecycle_.stop();
+    for (auto& lane : lanes_) {
+      lane.listener.reset();
+      lane.worker.reset();
+      lane.rxMapping.reset();
+      lane.arena.reset();
+      lane.context.reset();
+    }
+    rxPool_.reset();
+    txPool_.reset();
+    promise_.setException(folly::exception_wrapper{std::current_exception()});
+  }
+#endif
+}
 
+void Communicator::enableDirectSerialization() {
+  CpuDirectPool::setActive(txPool_);
+}
+void Communicator::runImpl() {
   VLOG(3) << "Using error handling mode: " << UcxConfigView::ucxxErrorHandling()
           << std::endl;
   VLOG(3) << "Using blocking progress mode: "
           << UcxConfigView::ucxxBlockingPolling() << std::endl;
 
-  running_.store(true);
 #ifdef VELOX_ENABLE_CUDF
   // Force CUDA context creation. CPU-only builds skip this entirely:
   // there is no GPU to initialize.
@@ -341,125 +383,211 @@ void Communicator::run() {
       cudaGetErrorString(cudaStatus));
 #endif
 
-  // create the UCXX context, worker, listener-context etc.
-  if (UcxConfigView::ucxxBlockingPolling()) {
-    context_ = ucxx::contextBuilder(ucxx::Context::defaultFeatureFlags).build();
-  } else {
-    // Keep wakeup enabled so external signals can interrupt a blocking worker
-    // and so ucxx can wake the progress thread when needed.
-    context_ = ucxx::contextBuilder(
-                   UCP_FEATURE_TAG | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP)
-                   .build();
-  }
-
-  // UCXX progress runs on a dedicated thread below, while exchange state
-  // machines submit requests from this communicator thread. Delay request
-  // submission onto the progress thread so RequestTag::request(),
-  // publishRequest(), and process() cannot race a completion callback.
-  worker_ = context_->workerBuilder()
-                .delayedSubmission(true)
-                .pythonFuture(false)
-                .build();
-
-  if (UcxConfigView::ucxxBlockingPolling()) {
-    // Communicator is using blocking progress mode.
-    worker_->initBlockingProgressMode();
-  }
-
-  // The destructor resets listener_ first, so the listener never outlives this.
-  listener_ = worker_
-                  ->listenerBuilder(
-                      port_,
-                      [this](
-                          std::shared_ptr<ucxx::Listener> /*listener*/,
-                          ucp_conn_request_h connRequest,
-                          std::shared_ptr<void> /*data*/) {
-                        listenerCallback(connRequest);
-                      })
-                  .build();
-
-#ifdef VELOX_ENABLE_CUDF
-  // Setup the active message callback that handles the
-  // initial handshake and creates the senders for the cudf path.
-  // CPU-only builds skip this: Acceptor.cpp / UcxExchangeServer.cpp
-  // aren't compiled in.
-  ucxx::AmReceiverCallbackInfo info(kAmCallbackOwner, kAmCallbackId);
-  worker_->registerAmReceiverCallback(info, &Acceptor::cStyleAMCallback);
-#endif
-
-  // Parallel callback for the CPU-row exchange path. The CPU acceptor
-  // creates a UcxCpuRowExchangeServer in response to its own handshakes.
-  ucxx::AmReceiverCallbackInfo cpuInfo(kAmCallbackOwner, kAmCpuCallbackId);
-  worker_->registerAmReceiverCallback(
-      cpuInfo, &UcxCpuRowAcceptor::cStyleAMCallback);
-
-  // The thread that called run() owns CommElement::process() /
-  // state-machine dispatch. The UCXX progress thread owns worker progress and
-  // callback execution so callbacks have one producer thread.
   const bool blockingMode = UcxConfigView::ucxxBlockingPolling();
-  LOG(INFO) << "Communicator starting one UCXX progress thread "
-            << "(maxWorkItemsPerDrain=" << maxWorkItemsPerDrain() << ")";
-#ifdef VELOX_ENABLE_CUDF
-  worker_->setProgressThreadStartCallback(
-      [](void* arg) {
-        const int device = *static_cast<int*>(arg);
-        auto cudaStatus = cudaSetDevice(device);
-        VELOX_CHECK(
-            cudaStatus == cudaSuccess,
-            "Failed to set CUDA device on UCXX progress thread: {} ({})",
-            static_cast<int>(cudaStatus),
-            cudaGetErrorString(cudaStatus));
-        cudaStatus = cudaFree(0);
-        VELOX_CHECK(
-            cudaStatus == cudaSuccess,
-            "Failed to initialize CUDA context on UCXX progress thread: {} ({})",
-            static_cast<int>(cudaStatus),
-            cudaGetErrorString(cudaStatus));
-      },
-      &cudaDevice);
+#ifndef VELOX_ENABLE_CUDF
+  settings_ = CpuExchangeSettings{};
+  cpuResumePercent();
+  if (settings_.txBytes && UcxConfigView::ucxxErrorHandling())
+    txPool_ = std::make_shared<CpuDirectPool>(settings_.txBytes);
+  if (settings_.rxBytes)
+    rxPool_ = std::make_shared<CpuDirectPool>(settings_.rxBytes);
 #endif
+  for (size_t i = 0; i < progressLayout_.size(); ++i) {
+    auto& lane = lanes_[i];
+    // create the UCXX context, worker, listener-context etc.
+    auto flags = blockingMode
+        ? ucxx::Context::defaultFeatureFlags
+        : (UCP_FEATURE_TAG | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP);
+    if (txPool_)
+      flags |= UCP_FEATURE_RMA;
+    lane.context = ucxx::contextBuilder(flags).build();
+    if (txPool_) {
+      const auto cfg = lane.context->getConfig();
+      auto proto = cfg.find("PROTO_ENABLE");
+      if (proto == cfg.end() ||
+          (proto->second != "n" && proto->second != "no" &&
+           proto->second != "0" && proto->second != "false")) {
+        lane.arena = CpuGetArena::tryMap(lane.context, txPool_, true);
+      }
+    }
+    if (rxPool_)
+      lane.rxMapping = CpuGetArena::tryMap(lane.context, rxPool_, false);
+
+    // UCXX progress runs on a dedicated thread below, while exchange state
+    // machines submit requests from this communicator thread. Delay request
+    // submission onto the progress thread so RequestTag::request(),
+    // publishRequest(), and process() cannot race a completion callback.
+    lane.worker = lane.context->workerBuilder()
+                      .delayedSubmission(true)
+                      .pythonFuture(false)
+                      .build();
+
+    if (i != 0)
+      continue;
+    // The worker owns its callback; do not retain the listener in the
+    // capture. A late connection is rejected on the invoking listener.
+    lane.listener =
+        lane.worker
+            ->listenerBuilder(
+                port_,
+                [this, i](
+                    std::shared_ptr<ucxx::Listener> listener,
+                    ucp_conn_request_h request,
+                    std::shared_ptr<void>) {
+                  try {
+#ifndef VELOX_ENABLE_CUDF
+                    if (!lifecycle_.acceptHandshake(
+                            [&] { listenerCallback(request, i); })) {
+                      const auto status =
+                          ucp_listener_reject(listener->getHandle(), request);
+                      if (status != UCS_OK) {
+                        LOG(ERROR)
+                            << "Failed to reject CPU exchange connection: "
+                            << ucs_status_string(status);
+                      }
+                    }
+#else
+                    listenerCallback(request, i);
+#endif
+                  } catch (const std::exception& e) {
+                    LOG(ERROR) << "UCX listener failed: " << e.what();
+                  } catch (...) {
+                    LOG(ERROR) << "UCX listener failed";
+                  }
+                })
+            .build();
+    lane.listenerIp = lane.listener->getIp();
+    lane.listenerPort = lane.listener->getPort();
+
+#ifdef VELOX_ENABLE_CUDF
+    // Setup the active message callback that handles the
+    // initial handshake and creates the senders for the cudf path.
+    // CPU-only builds skip this: Acceptor.cpp / UcxExchangeServer.cpp
+    // aren't compiled in.
+    ucxx::AmReceiverCallbackInfo info(kAmCallbackOwner, kAmCallbackId);
+    lane.worker->registerAmReceiverCallback(info, &Acceptor::cStyleAMCallback);
+#endif
+
+    // Parallel callback for the CPU-row exchange path. The CPU acceptor
+    // creates a UcxCpuRowExchangeServer in response to its own handshakes.
+    ucxx::AmReceiverCallbackInfo cpuInfo(kAmCallbackOwner, kAmCpuCallbackId);
+#ifndef VELOX_ENABLE_CUDF
+    lane.worker->registerAmReceiverCallback(
+        cpuInfo, [](std::shared_ptr<ucxx::Request> request, ucp_ep_h ep) {
+          try {
+            auto c = Communicator::getInstance();
+            if (c->lifecycle_.acceptHandshake([&] {
+                  UcxCpuRowAcceptor::cStyleAMCallback(std::move(request), ep);
+                })) {
+              return;
+            }
+          } catch (const std::exception& e) {
+            LOG(ERROR) << "CPU progress handshake failed: " << e.what();
+          } catch (...) {
+            LOG(ERROR) << "CPU progress handshake failed";
+          }
+          // An invalid AM has no trustworthy response tag. Wake the peer
+          // through endpoint failure instead of dropping its request.
+          try {
+            auto c = Communicator::getInstance();
+            if (auto ref = c->findEndpointRefByHandle(ep)) {
+              c->deferEndpointCleanup(std::move(ref));
+            }
+          } catch (...) {
+            LOG(ERROR) << "Could not defer failed CPU handshake";
+          }
+        });
+#else
+    lane.worker->registerAmReceiverCallback(
+        cpuInfo, &UcxCpuRowAcceptor::cStyleAMCallback);
+#endif
+
+    // The thread that called run() owns CommElement::process() /
+    // state-machine dispatch. The UCXX progress thread owns worker progress and
+    // callback execution. A single connection stays on its owning worker.
+    LOG(INFO) << "Communicator starting one UCXX progress thread "
+              << "(maxWorkItemsPerDrain=" << maxWorkItemsPerDrain() << ")";
+#ifdef VELOX_ENABLE_CUDF
+    lane.worker->setProgressThreadStartCallback([device = cudaDevice](
+                                                    std::shared_ptr<void>) {
+      auto cudaStatus = cudaSetDevice(device);
+      VELOX_CHECK(
+          cudaStatus == cudaSuccess,
+          "Failed to set CUDA device on UCXX progress thread: {} ({})",
+          static_cast<int>(cudaStatus),
+          cudaGetErrorString(cudaStatus));
+      cudaStatus = cudaFree(0);
+      VELOX_CHECK(
+          cudaStatus == cudaSuccess,
+          "Failed to initialize CUDA context on UCXX progress thread: {} ({})",
+          static_cast<int>(cudaStatus),
+          cudaGetErrorString(cudaStatus));
+    });
+#endif
+  }
 
   // A worker address is immutable for the lifetime of its UCX worker. Read it
   // synchronously before the progress thread introduces concurrent worker
   // access. Fetching it from each CPU exchange source instead schedules work
   // on the single UCXX progress thread and can time out under a burst of
   // all-to-all handshakes.
-  try {
-    auto address = worker_->addressBuilder().build();
-    if (address != nullptr) {
-      const auto addressView = address->getStringView();
-      if (!addressView.empty() &&
-          addressView.size() <= kMaxCpuRowWorkerAddressBytes) {
-        std::lock_guard<std::mutex> lock(workerAddressMutex_);
-        workerAddress_.assign(addressView.data(), addressView.size());
+  for (size_t i = 0; i < progressLayout_.size(); ++i) {
+    try {
+      auto address = lanes_[i].worker->addressBuilder().build();
+      if (address != nullptr) {
+        const auto addressView = address->getStringView();
+        if (!addressView.empty() &&
+            addressView.size() <= kMaxCpuRowWorkerAddressBytes) {
+          std::lock_guard<std::mutex> lock(workerAddressMutex_);
+          workerAddresses_[i].assign(addressView.data(), addressView.size());
+        } else {
+          LOG(WARNING) << "UCX worker address has unsupported size "
+                       << addressView.size()
+                       << "; same-host CPU exchanges will "
+                       << "use the listener endpoint";
+        }
       } else {
-        LOG(WARNING) << "UCX worker address has unsupported size "
-                     << addressView.size() << "; same-host CPU exchanges will "
-                     << "use the listener endpoint";
+        LOG(WARNING)
+            << "UCX returned a null worker address; same-host CPU exchanges will "
+               "use the listener endpoint";
       }
-    } else {
+    } catch (const std::exception& error) {
+      // The worker-address field is an optional same-host optimization in the
+      // CPU handshake. An empty address keeps the listener endpoint as the data
+      // path instead of aborting the worker during startup.
       LOG(WARNING)
-          << "UCX returned a null worker address; same-host CPU exchanges will "
-             "use the listener endpoint";
+          << "Could not cache UCX worker address: " << error.what()
+          << "; same-host CPU exchanges will use the listener endpoint";
+    } catch (...) {
+      LOG(WARNING)
+          << "Could not cache UCX worker address: unknown error; same-host CPU "
+             "exchanges will use the listener endpoint";
     }
-  } catch (const std::exception& error) {
-    // The worker-address field is an optional same-host optimization in the
-    // CPU handshake. An empty address keeps the listener endpoint as the data
-    // path instead of aborting the worker during startup.
-    LOG(WARNING) << "Could not cache UCX worker address: " << error.what()
-                 << "; same-host CPU exchanges will use the listener endpoint";
-  } catch (...) {
-    LOG(WARNING)
-        << "Could not cache UCX worker address: unknown error; same-host CPU "
-           "exchanges will use the listener endpoint";
   }
+  auto finish = [this](size_t index) {
+    auto& worker = lanes_[index].worker;
+    if (worker && worker->isProgressThreadRunning()) {
+      worker->stopProgressThread();
+    }
+  };
+  lifecycle_.startAll(
+      progressLayout_.size(),
+      [this, blockingMode](size_t index) {
+        lanes_[index].worker->startProgressThread(
+            !blockingMode, blockingMode ? 0 : 1);
+      },
+      finish);
+  auto join = folly::makeGuard([&] {
+    lifecycle_.stop();
+    lifecycle_.finishAll(progressLayout_.size(), finish);
+    CpuDirectPool::setActive(nullptr);
+  });
 
-  worker_->startProgressThread(!blockingMode, blockingMode ? 0 : 1);
-
+  VELOX_CHECK(progressReady(), "Communicator stopped during startup");
   promise_.setValue();
 
   VLOG(3) << "Communicator running.";
-  while (running_) {
+  while (lifecycle_.running()) {
     try {
       // Periodic heartbeat for diagnostic logging.
       auto now = std::chrono::steady_clock::now();
@@ -537,14 +665,7 @@ void Communicator::run() {
       // UCX callbacks cannot call closeBlocking() (which progresses the
       // worker) or iterate communicators_, so they defer cleanup to
       // this main loop via deferEndpointCleanup().
-      while (auto ep = deferredEndpointCleanup_.pop()) {
-        VLOG(3) << "Processing deferred endpoint cleanup";
-        // First, close all communicators associated with this endpoint.
-        // This must happen before removeEndpointRef() which may destroy
-        // the endpoint.
-        ep->closeAndDrainCommunicators();
-        removeEndpointRef(ep);
-      }
+      drainEndpointCleanup();
 
       // Drain primary-thread work. The UCXX progress thread is the only
       // thread that progresses the worker.
@@ -564,24 +685,23 @@ void Communicator::run() {
   }
   VLOG(3) << "Communicator stopping.";
 
+  lifecycle_.quiesceHandshakes();
   drainRequestsForShutdown();
-
-  if (worker_) {
-    worker_->stopProgressThread();
-  }
+#ifndef VELOX_ENABLE_CUDF
+  closeCpuEndpoints();
+#endif
 }
 
 /// @brief Stops the communicator, called from an outside thread.
 void Communicator::stop() {
-  running_.store(false);
+  lifecycle_.stop();
   signalWorker();
   size_t elementsSize;
   {
     std::lock_guard<std::mutex> lock(elemMutex_);
     elementsSize = elements_.size();
   }
-  // endpoints_ is only accessed from the Communicator thread, so reading it
-  // here would be a data race.
+  // Do not read the endpoint maps without their own locks.
   VLOG(3) << "In Communicator::stop "
           << " elements_.size(): " << elementsSize
           << " workQueue_.size(): " << workQueue_.size();
@@ -594,7 +714,7 @@ bool Communicator::registerCommElement(std::shared_ptr<CommElement> comms) {
   // mutex through admission ensures the shutdown snapshot cannot miss an
   // element that was accepted but has not reached the work queue yet.
   std::lock_guard<std::mutex> registrationLock(registrationMutex_);
-  if (shutdownDraining_.load(std::memory_order_acquire)) {
+  if (!progressReady() || shutdownDraining_.load(std::memory_order_acquire)) {
     if (comms->supportsCommunicatorShutdownDrain()) {
       std::lock_guard<std::recursive_mutex> processLock(comms->processMutex_);
       comms->forceCloseForShutdown();
@@ -614,8 +734,12 @@ bool Communicator::registerCommElement(std::shared_ptr<CommElement> comms) {
 }
 
 void Communicator::signalWorker() {
-  if (worker_ && UcxConfigView::ucxxBlockingPolling()) {
-    worker_->signal();
+  if (UcxConfigView::ucxxBlockingPolling()) {
+    lifecycle_.whileOpen(0, [this](size_t) {
+      for (size_t i = 0; i < progressLayout_.size(); ++i) {
+        lanes_[i].worker->signal();
+      }
+    });
   }
 }
 
@@ -667,8 +791,7 @@ std::shared_ptr<EndpointRef> Communicator::assocEndpointRef(
     auto it = endpoints_.find(hostPort);
     if (it != endpoints_.end()) {
       std::shared_ptr<EndpointRef> ep = it->second;
-      ep->addCommElem(comms);
-      return ep;
+      return ep->addCommElem(comms) ? ep : nullptr;
     }
   }
 
@@ -678,7 +801,8 @@ std::shared_ptr<EndpointRef> Communicator::assocEndpointRef(
   const bool errorHandling = UcxConfigView::ucxxErrorHandling();
   std::shared_ptr<ucxx::Endpoint> ep;
   try {
-    ep = worker_->endpointBuilder(hostPort.hostname, hostPort.port)
+    ep = lanes_[0]
+             .worker->endpointBuilder(hostPort.hostname, hostPort.port)
              .endpointErrorHandling(errorHandling)
              .build();
   } catch (const std::exception& e) {
@@ -691,6 +815,7 @@ std::shared_ptr<EndpointRef> Communicator::assocEndpointRef(
   }
 
   auto epRef = std::make_shared<EndpointRef>(ep);
+  epRef->dataLane = progressLayout_.laneForConnection(nextOutbound_++);
   epRef->addCommElem(comms);
   if (errorHandling) {
     try {
@@ -709,8 +834,7 @@ std::shared_ptr<EndpointRef> Communicator::assocEndpointRef(
     auto [it, inserted] = endpoints_.insert(std::pair{hostPort, epRef});
     if (!inserted) {
       std::shared_ptr<EndpointRef> existing = it->second;
-      existing->addCommElem(comms);
-      return existing;
+      return existing->addCommElem(comms) ? existing : nullptr;
     }
   }
   return epRef;
@@ -733,7 +857,18 @@ Communicator::createSameHostEndpointRefFromWorkerAddress(
     return nullptr;
   }
 
+  return createDataEndpoint(workerAddress, std::move(peerIp), 0, false);
+}
+std::shared_ptr<EndpointRef> Communicator::createDataEndpoint(
+    std::string_view workerAddress,
+    std::string peerIp,
+    size_t lane,
+    bool remote) {
+  if (workerAddress.empty() || lane >= progressLayout_.size())
+    return nullptr;
   std::string key{workerAddress};
+  key.push_back(static_cast<char>(lane));
+  key.push_back(static_cast<char>(remote));
   {
     std::lock_guard<std::mutex> lock(endpointsMutex_);
     auto it = workerAddressEndpoints_.find(key);
@@ -742,17 +877,13 @@ Communicator::createSameHostEndpointRefFromWorkerAddress(
     }
   }
 
-  // This is a same-host worker-address data connection, not the listener
-  // bootstrap connection. UCX shared-memory transports do not support peer
-  // failure handling; enabling it forces TCP selection or makes sm-only
-  // endpoint creation fail. The same-host predicate above includes IPC/PID
-  // namespace identity, so keep error handling on cross-host/listener
-  // connections and leave it off here to preserve the shared-memory path.
-  constexpr bool kErrorHandling = false;
+  // Only SHM requires disabling peer error handling.
+  const bool kErrorHandling = remote && UcxConfigView::ucxxErrorHandling();
   std::shared_ptr<ucxx::Endpoint> ep;
   try {
-    auto address = ucxx::AddressBuilder(key).build();
-    ep = worker_->endpointBuilder(address)
+    auto address = ucxx::AddressBuilder(std::string(workerAddress)).build();
+    ep = lanes_[lane]
+             .worker->endpointBuilder(address)
              .endpointErrorHandling(kErrorHandling)
              .build();
   } catch (const std::exception& e) {
@@ -764,11 +895,11 @@ Communicator::createSameHostEndpointRefFromWorkerAddress(
     return nullptr;
   }
 
-  auto epRef = std::make_shared<EndpointRef>(ep, std::move(peerIp));
+  auto epRef = std::make_shared<EndpointRef>(ep, std::move(peerIp), lane);
   try {
     ep->setCloseCallback(EndpointRef::onClose, epRef);
   } catch (const std::exception& e) {
-    LOG(WARNING) << "CPU same-host UCX endpoint closed before close callback "
+    LOG(WARNING) << "CPU data UCX endpoint closed before close callback "
                     "registration: "
                  << e.what();
     return nullptr;
@@ -784,6 +915,21 @@ Communicator::createSameHostEndpointRefFromWorkerAddress(
   return epRef;
 }
 
+bool Communicator::isNativeRc(const std::shared_ptr<EndpointRef>& ref) const {
+  if (!ref || !ref->endpoint_ || !progressReady()) {
+    return false;
+  }
+  // Wireup can replace the worker's endpoint configuration while another
+  // thread is inspecting it. Query only on its owner. UCXX executes this
+  // inline when called from that worker's active-message callback.
+  bool native = false;
+  auto& worker = lanes_.at(ref->progressLane).worker;
+  return worker->registerControlPre(
+             [&] { native = cpuNativeRc(ref->endpoint_->getHandle()); },
+             3'000'000'000ULL) &&
+      native;
+}
+
 void Communicator::logUnexpectedSameHostEndpointTransport(
     const std::shared_ptr<EndpointRef>& endpointRef,
     uint32_t peerHostIdHash) const {
@@ -791,16 +937,28 @@ void Communicator::logUnexpectedSameHostEndpointTransport(
       !hasSameHostTransportIdentity(peerHostIdHash)) {
     return;
   }
-  logUnexpectedSameHostTransport(
-      endpointRef->endpoint_,
-      endpointRef->getPeerIp(),
-      hostIdHash_,
-      peerHostIdHash);
+  // Keep transport inspection on the owner even for the legacy SHM path.
+  auto& worker = lanes_.at(endpointRef->progressLane).worker;
+  if (progressReady()) {
+    std::ignore = worker->registerControlPre(
+        [&] {
+          try {
+            logUnexpectedSameHostTransport(
+                endpointRef->endpoint_,
+                endpointRef->getPeerIp(),
+                hostIdHash_,
+                peerHostIdHash);
+          } catch (...) {
+            LOG(WARNING) << "CPU transport inspection failed";
+          }
+        },
+        3'000'000'000ULL);
+  }
 }
 
-std::string Communicator::getWorkerAddress() const {
+std::string Communicator::getWorkerAddress(size_t lane) const {
   std::lock_guard<std::mutex> lock(workerAddressMutex_);
-  return workerAddress_;
+  return workerAddresses_.at(lane);
 }
 
 void Communicator::removeEndpointRef(std::shared_ptr<EndpointRef> ep) {
@@ -829,14 +987,68 @@ void Communicator::removeEndpointRef(std::shared_ptr<EndpointRef> ep) {
     }
   }
 
+  {
+    std::lock_guard<std::mutex> lock(acceptor_.mutex_);
+    auto& refs = acceptor_.handleToEndpointRef_;
+    for (auto it = refs.begin(); it != refs.end(); ++it) {
+      if (it->second == ep) {
+        refs.erase(it);
+        break;
+      }
+    }
+  }
   // UCXX closeBlocking() submits work to the UCXX progress thread and waits
   // for it. Listener callbacks run on that thread and also take
   // endpointsMutex_, so this call must remain outside the map lock.
+  if (ep->liveKeys->load() != 0) {
+    // Only the forced-timeout path can have keys after the drain. Never
+    // destroy an endpoint underneath a read: retain it through teardown.
+    LOG(WARNING) << "Retaining CPU endpoint with unretired GET keys";
+    quarantinedEndpoints_.insert(ep);
+    return;
+  }
   if (ep->endpoint_ && ep->endpoint_->isAlive()) {
     VLOG(3) << "In Communicator::removeEndpointRef call closeBlocking";
     ep->endpoint_->closeBlocking();
   }
   VLOG(3) << "- Communicator::removeEndpointRef";
+}
+
+void Communicator::drainEndpointCleanup() {
+  while (auto ep = deferredEndpointCleanup_.pop()) {
+    ep->closeAndDrainCommunicators();
+    removeEndpointRef(ep);
+  }
+}
+
+void Communicator::closeCpuEndpoints() {
+  // No handshakes or elements can install endpoints after the shutdown
+  // snapshot. Close on the dispatcher, outside map locks, with UCXX progress
+  // still running. A late request must observe disconnect, not a dead peer.
+  std::set<std::shared_ptr<EndpointRef>> refs;
+  {
+    std::lock_guard<std::mutex> lock(endpointsMutex_);
+    for (auto& [key, ref] : endpoints_)
+      refs.insert(std::move(ref));
+    endpoints_.clear();
+    for (auto& [key, ref] : workerAddressEndpoints_)
+      refs.insert(std::move(ref));
+    workerAddressEndpoints_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(acceptor_.mutex_);
+    for (auto& [handle, ref] : acceptor_.handleToEndpointRef_)
+      refs.insert(std::move(ref));
+    acceptor_.handleToEndpointRef_.clear();
+  }
+  for (const auto& ref : refs) {
+    ref->closeAndDrainCommunicators();
+    removeEndpointRef(ref);
+  }
+  refs.clear();
+  drainEndpointCleanup();
+  lanes_[0].listener.reset();
+  sweepDeferredRequests();
 }
 
 void Communicator::deferEndpointCleanup(std::shared_ptr<EndpointRef> ep) {
@@ -866,7 +1078,8 @@ void Communicator::deferRequestCleanup(std::shared_ptr<ucxx::Request> request) {
 }
 
 void Communicator::deferTagReceiveCancellation(
-    std::vector<std::shared_ptr<ucxx::Request>> requests) {
+    std::vector<std::shared_ptr<ucxx::Request>> requests,
+    size_t progressLane) {
   auto batch = std::make_shared<std::vector<std::shared_ptr<ucxx::Request>>>();
   batch->reserve(requests.size());
   for (auto& request : requests) {
@@ -878,28 +1091,25 @@ void Communicator::deferTagReceiveCancellation(
     return;
   }
 
-  bool registered = false;
-  {
-    // The target requests registered their populateDelayedSubmission callbacks
-    // before their constructors returned. Register this sentinel on the same
-    // mutexed FIFO while shutdown intake is open. Whether it lands in the
-    // current or next fixed snapshot, every target is published first.
-    std::lock_guard<std::mutex> lock(requestCancellationIntakeMutex_);
-    if (!requestCancellationIntakeClosed_ && worker_) {
-      worker_->registerDelayedSubmission(batch->front(), [this, batch]() {
-        for (const auto& request : *batch) {
-          if (!request->isCompleted()) {
-            request->cancel();
-          }
-        }
-        std::lock_guard<std::mutex> lock(deferredRequestsMutex_);
-        for (auto& request : *batch) {
-          deferredRequests_.push_back(std::move(request));
-        }
+  // The target requests registered their populateDelayedSubmission callbacks
+  // before their constructors returned. Register this sentinel on the same
+  // mutexed FIFO while shutdown intake is open. Whether it lands in the
+  // current or next fixed snapshot, every target is published first.
+  const bool registered =
+      lifecycle_.whileOpen(progressLane, [this, &batch](size_t index) {
+        lanes_.at(index).worker->registerDelayedSubmission(
+            batch->front(), [this, batch]() {
+              for (const auto& request : *batch) {
+                if (!request->isCompleted()) {
+                  request->cancel();
+                }
+              }
+              std::lock_guard<std::mutex> lock(deferredRequestsMutex_);
+              for (auto& request : *batch) {
+                deferredRequests_.push_back(std::move(request));
+              }
+            });
       });
-      registered = true;
-    }
-  }
 
   if (registered) {
     signalWorker();
@@ -954,7 +1164,7 @@ void Communicator::drainRequestsForShutdown() {
   registrationLock.unlock();
 
   // Begin graceful close while UCXX progress and work-queue intake remain
-  // alive. CPU-row sources may need callbacks for one committed data bundle
+  // alive. CPU-row sources may need callbacks for committed data bundles
   // and the producer's final metadata marker before they can unregister.
   for (auto& element : elements) {
     workQueue_.erase(element);
@@ -968,6 +1178,9 @@ void Communicator::drainRequestsForShutdown() {
   const auto elementDrainDeadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < elementDrainDeadline) {
+#ifndef VELOX_ENABLE_CUDF
+    drainEndpointCleanup();
+#endif
     drainWorkQueue();
     sweepDeferredRequests();
 
@@ -1010,27 +1223,14 @@ void Communicator::drainRequestsForShutdown() {
     }
   }
 
-  {
-    // deferTagReceiveCancellation() holds this mutex through its nonblocking
-    // FIFO registration. Once this store is visible, every accepted sentinel
-    // is already queued ahead of the shutdown barriers.
-    std::lock_guard<std::mutex> lock(requestCancellationIntakeMutex_);
-    requestCancellationIntakeClosed_ = true;
-  }
-
-  if (!worker_ || !worker_->isProgressThreadRunning()) {
-    return;
-  }
-
-  // Request submissions and generic-pre callbacks take independent fixed
-  // snapshots. Barrier one can share a cycle whose request snapshot missed a
-  // just-registered cancellation sentinel. Registering barrier two only after
-  // barrier one returns forces a later request snapshot to run first.
-  constexpr uint64_t kProgressCallbackTimeoutNs = 3'000'000'000ULL;
-  const bool firstBarrier =
-      worker_->registerGenericPre([]() {}, kProgressCallbackTimeoutNs);
-  const bool secondBarrier = firstBarrier &&
-      worker_->registerGenericPre([]() {}, kProgressCallbackTimeoutNs);
+  // The two independent UCXX snapshots (delayed submissions and generic
+  // pre callbacks) require two ordered barriers on *each* progress thread.
+  const bool secondBarrier =
+      lifecycle_.drain(progressLayout_.size(), [this](size_t index) {
+        auto& worker = lanes_[index].worker;
+        return worker && worker->isProgressThreadRunning() &&
+            worker->registerGenericPre([]() {}, 3'000'000'000ULL);
+      });
   if (!secondBarrier) {
     LOG(WARNING)
         << "Timed out draining delayed UCXX cancellation submissions during "
@@ -1040,6 +1240,9 @@ void Communicator::drainRequestsForShutdown() {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < deadline) {
+#ifndef VELOX_ENABLE_CUDF
+    drainEndpointCleanup();
+#endif
     sweepDeferredRequests();
     size_t pending;
     {
@@ -1099,7 +1302,6 @@ void Communicator::drainWorkQueue() {
     std::this_thread::yield();
   }
 }
-
 std::shared_ptr<EndpointRef> Communicator::findEndpointRefByHandle(
     ucp_ep_h handle) {
   std::lock_guard<std::mutex> lock(acceptor_.mutex_);
@@ -1115,21 +1317,23 @@ const std::string& Communicator::getCoordinatorUrl() {
 }
 
 std::string Communicator::getListenerIp() const {
-  if (listener_) {
-    return listener_->getIp();
+  if (lifecycle_.published()) {
+    return lanes_[0].listenerIp;
   }
   return "";
 }
 
 uint16_t Communicator::getListenerPort() const {
-  if (listener_) {
-    return listener_->getPort();
+  if (lifecycle_.published()) {
+    return lanes_[0].listenerPort;
   }
   return port_;
 }
 
 /// @brief The callback method that is invoked when a client connects.
-void Communicator::listenerCallback(ucp_conn_request_h conn_request) {
+void Communicator::listenerCallback(
+    ucp_conn_request_h conn_request,
+    size_t index) {
   char ip_str[INET6_ADDRSTRLEN];
   char port_str[INET6_ADDRSTRLEN];
   ucp_conn_request_attr_t attr{};
@@ -1146,11 +1350,23 @@ void Communicator::listenerCallback(ucp_conn_request_h conn_request) {
   // shared. This guarantees that between any two nodes, there will be at most 2
   // endpoints, one per direction. For compatibility reasons, both incoming and
   // outgoing endpoints are represented using the EndpointRef.
-  auto endpoint = listener_->endpointBuilder(conn_request)
+  auto endpoint = lanes_[index]
+                      .listener->endpointBuilder(conn_request)
                       .endpointErrorHandling(UcxConfigView::ucxxErrorHandling())
                       .build();
   // Pass the peer's actual IP to EndpointRef for reliable intra-node detection.
-  auto epRef = std::make_shared<EndpointRef>(endpoint, std::string(ip_str));
+  auto epRef =
+      std::make_shared<EndpointRef>(endpoint, std::string(ip_str), index);
+  epRef->dataLane = progressLayout_.laneForConnection(nextInbound_++);
+  // The handle map owns incoming references in multi-worker mode;
+  // only outgoing connections use HostPort.
+  if (progressLayout_.enabled()) {
+    acceptor_.registerEndpointRef(epRef);
+    if (UcxConfigView::ucxxErrorHandling()) {
+      endpoint->setCloseCallback(EndpointRef::onClose, epRef);
+    }
+    return;
+  }
   if (UcxConfigView::ucxxErrorHandling()) {
     endpoint->setCloseCallback(EndpointRef::onClose, epRef);
   }

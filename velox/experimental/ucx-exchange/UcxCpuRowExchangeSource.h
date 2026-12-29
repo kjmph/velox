@@ -22,6 +22,7 @@
 #include "velox/exec/Exchange.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/CpuGetProtocol.h"
 #include "velox/experimental/ucx-exchange/CpuRowFrameCompletionTracker.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
@@ -34,6 +35,8 @@
 /// delivery over UCX.
 
 namespace facebook::velox::ucx_exchange {
+class CpuGetFailure;
+class CpuGetRemote;
 
 class UcxCpuRowExchangeSource
     : public CommElement,
@@ -87,9 +90,7 @@ class UcxCpuRowExchangeSource
   /// ensures exactly one wake-up per dormant period.
   void resumeFromBackpressure();
 
-  // With 64 MB bundled sends we want a tall receive queue before we stall the
-  // sender. The defaults cap at ~16 GB per destination while giving the
-  // Communicator progress thread enough slack to keep landing tagSends.
+  // Count-based backpressure is independent of the queue byte window.
   static constexpr int32_t kDefaultBackpressureHighWaterMark = 256;
   static constexpr int32_t kDefaultBackpressureLowWaterMark = 128;
 
@@ -118,6 +119,10 @@ class UcxCpuRowExchangeSource
   // The completion tracker accepts each frame index once; when all unique
   // frames complete we build the chain and enqueue.
   struct DataAndMetadata {
+    std::shared_ptr<CpuReceiveWindow::Credit> credit;
+    CpuGetTicket ticket;
+    std::vector<int64_t> offsets;
+    std::shared_ptr<class CpuGetRemote> remote;
     uint32_t sequenceNumber{0};
     UcxCpuRowMetadataMsg metadata;
     std::vector<std::shared_ptr<uint8_t>> frameBufs;
@@ -161,6 +166,10 @@ class UcxCpuRowExchangeSource
   /// the current bundle is received and discarded, then the source consumes
   /// the producer's sequenced final metadata marker.
   void startAbortDrain();
+  void drainDiscard(std::shared_ptr<DataAndMetadata> data);
+  void grantTagged(uint32_t sequence, bool discard);
+  void releaseRead(const CpuGetTicket& ticket);
+  bool reserveReceive(DataAndMetadata& data);
 
   void processAbortDrain();
 
@@ -168,7 +177,7 @@ class UcxCpuRowExchangeSource
 
   void getMetadata(uint32_t sequenceNumber);
 
-  bool pauseForBackpressureIfNeeded();
+  bool pauseForBackpressureIfNeeded(DataAndMetadata& data);
 
   void onMetadata(
       uint32_t sequenceNumber,
@@ -201,7 +210,10 @@ class UcxCpuRowExchangeSource
   const std::string taskId_;
 
   const PartitionKey partitionKey_;
-  const uint32_t partitionKeyHash_;
+  const uint32_t sourceStream_;
+  uint32_t producerStream_{0};
+  uint64_t cookie_{0};
+  std::shared_ptr<EndpointRef> bootstrap_;
 
   std::atomic<ReceiverState> state_;
 
@@ -231,7 +243,13 @@ class UcxCpuRowExchangeSource
   std::shared_ptr<ucxx::Request> handshakeResponseRequest_{nullptr};
   std::shared_ptr<ucxx::Request> dataEndpointAckRequest_{nullptr};
   std::shared_ptr<ucxx::Request> abortRequest_{nullptr};
+  std::shared_ptr<CpuGetFailure> failure_;
   std::vector<std::shared_ptr<ucxx::Request>> metadataRequests_;
+  uint8_t getDepth_{0};
+  bool taggedInFlight_{false};
+  bool metadataOutstanding_{false};
+  std::shared_ptr<class CpuGetRemote> remoteKey_;
+  std::vector<std::shared_ptr<ucxx::Request>> remoteRequests_;
   std::vector<std::shared_ptr<ucxx::Request>> dataRequests_;
   std::shared_ptr<DataAndMetadata> pendingDataReceive_;
 };

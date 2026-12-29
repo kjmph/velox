@@ -33,6 +33,31 @@
 
 namespace facebook::velox::ucx_exchange {
 
+TEST(CpuRowReceiveQueueTest, lateCompletionCannotStrandAbortCredit) {
+  constexpr size_t window = 64ULL << 20;
+  for (bool error : {true, false}) {
+    UcxCpuRowExchangeQueue queue(1);
+    auto late = std::make_unique<UcxCpuRowPayload>();
+    late->receiveCredit = queue.window->request(window, window, [] {});
+    bool resumed = false;
+    auto waiting = queue.window->request(1, window, [&] { resumed = true; });
+    ASSERT_FALSE(waiting->ready());
+    if (error) {
+      queue.setError("peer lost");
+    } else {
+      queue.close();
+    }
+    std::vector<ContinuePromise> promises;
+    {
+      std::lock_guard lock(queue.mutex());
+      queue.enqueueLocked(std::move(late), promises);
+      EXPECT_TRUE(queue.empty());
+    }
+    EXPECT_TRUE(resumed);
+    EXPECT_TRUE(waiting->ready());
+  }
+}
+
 class UcxCpuRowOutputQueueTest : public testing::Test {
  protected:
   using Destination = UcxCpuRowPartitionedOutput::Destination;
@@ -135,7 +160,7 @@ class TestCpuRowExchangeServerLifecycle
 using ExchangeServerAdmission =
     UcxCpuRowOutputQueueManager::ExchangeServerAdmission;
 
-TEST(CpuRowHandshakeResponseTest, rejectionIsCompatibleWithVersionOneReaders) {
+TEST(CpuRowHandshakeResponseTest, rejectionCarriesTerminalStatus) {
   CpuRowHandshakeResponseHeader accepted;
   EXPECT_EQ(accepted.status, CpuRowHandshakeResponseStatus::kAccepted);
   EXPECT_EQ(accepted.dataEndpointMode, CpuRowDataEndpointMode::kBootstrap);
@@ -576,6 +601,21 @@ TEST_F(
   queueManager->removeTask(taskId);
 }
 
+TEST_F(UcxCpuRowOutputQueueTest, promoteOnlyAfterFinalFanoutIsKnown) {
+  using Kind = core::PartitionedOutputNode::Kind;
+  for (uint32_t destinations : {1, 2}) {
+    auto task = makeTask("placeholder-" + std::to_string(destinations));
+    auto queue = std::make_shared<UcxCpuRowOutputQueue>(nullptr, 1, 0);
+    queue->deleteResults(0);
+    bool consumed = false;
+    ASSERT_TRUE(
+        queue->initialize(task, destinations, 1, Kind::kPartitioned, consumed));
+    EXPECT_EQ(consumed, destinations == 1);
+    EXPECT_EQ(queue->isFinished(), consumed);
+    task->requestAbort().wait();
+  }
+}
+
 TEST_F(
     UcxCpuRowOutputQueueTest,
     deletedPlaceholderDestinationStaysDeletedAfterInitialization) {
@@ -885,7 +925,12 @@ TEST_F(
   EXPECT_EQ(stats.bufferedBytes, 8);
   EXPECT_EQ(stats.bufferedPages, 2);
 
-  auto first = queue->tryGetData(/*destination=*/0);
+  // A page that doesn't fit the unfilled tail of a bundle must stay at
+  // the head, with its accounting intact. An exact fit can be consumed.
+  EXPECT_EQ(queue->tryGetData(0, 2), nullptr);
+  EXPECT_EQ(queue->stats().bufferedBytes, 8);
+  EXPECT_EQ(queue->stats().bufferedPages, 2);
+  auto first = queue->tryGetData(0, 3);
   ASSERT_NE(first, nullptr);
   EXPECT_EQ(first->numBytes, 3);
   stats = queue->stats();

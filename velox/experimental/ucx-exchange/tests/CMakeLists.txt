@@ -14,6 +14,46 @@
 
 find_package(Threads REQUIRED)
 
+add_executable(ucx_cpu_progress_stress CpuProgressStress.cpp)
+target_link_libraries(ucx_cpu_progress_stress PRIVATE Threads::Threads)
+add_test(NAME ucx_cpu_progress_stress COMMAND ucx_cpu_progress_stress 2500)
+set_tests_properties(ucx_cpu_progress_stress PROPERTIES TIMEOUT 900)
+
+add_executable(ucx_cpu_direct_test CpuDirectTest.cpp)
+target_link_libraries(
+  ucx_cpu_direct_test
+  PRIVATE
+    Boost::headers
+    ucxx::ucxx
+    ucx::ucp
+    ucx::ucs
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads
+)
+add_test(NAME ucx_cpu_direct_test COMMAND ucx_cpu_direct_test)
+set_tests_properties(ucx_cpu_direct_test PROPERTIES TIMEOUT 300 ENVIRONMENT "UCX_TLS=tcp,self")
+
+if(NOT VELOX_ENABLE_CUDF)
+  add_executable(ucx_cpu_row_loopback_test CpuRowLoopbackTest.cpp)
+  target_link_libraries(
+    ucx_cpu_row_loopback_test
+    PRIVATE
+      velox_ucx_exchange
+      velox_exec
+      velox_presto_serializer
+      Folly::folly
+      GTest::gtest
+      GTest::gtest_main
+      Threads::Threads
+  )
+  add_test(NAME ucx_cpu_row_loopback_test COMMAND ucx_cpu_row_loopback_test)
+  set_tests_properties(
+    ucx_cpu_row_loopback_test
+    PROPERTIES TIMEOUT 180 ENVIRONMENT "UCX_TLS=tcp,self;VELOX_UCX_CPU_TX_MIB=0"
+  )
+endif()
+
 add_executable(ucx_communicator_test CommunicatorTest.cpp)
 
 add_test(NAME ucx_communicator_test COMMAND ucx_communicator_test)

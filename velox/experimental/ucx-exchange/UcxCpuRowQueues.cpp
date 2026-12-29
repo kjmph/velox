@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/experimental/ucx-exchange/UcxCpuRowQueues.h"
+#include "velox/experimental/ucx-exchange/CpuProgress.h"
 
 #include <algorithm>
 #include <functional>
@@ -103,14 +104,14 @@ UcxCpuRowDestinationQueue::Data UcxCpuRowDestinationQueue::getData(
   return {std::move(data), {}, true};
 }
 
-std::shared_ptr<UcxCpuRowPayload>
-UcxCpuRowDestinationQueue::tryDequeueLocked() {
+std::shared_ptr<UcxCpuRowPayload> UcxCpuRowDestinationQueue::tryDequeueLocked(
+    int64_t maxBytes) {
   if (queue_.empty()) {
     return nullptr;
   }
   // The end-of-stream null marker must go through the regular getData
   // path; bundling shouldn't swallow it. Leave it at the head.
-  if (queue_.front() == nullptr) {
+  if (!queue_.front() || queue_.front()->numBytes > maxBytes) {
     return nullptr;
   }
   auto data = std::move(queue_.front());
@@ -174,7 +175,7 @@ UcxCpuRowOutputQueue::UcxCpuRowOutputQueue(
     : task_(task), kind_(kind), numDrivers_(numDrivers) {
   if (task_) {
     maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
-    continueSize_ = (maxSize_ * kContinuePct) / 100;
+    continueSize_ = (maxSize_ * cpuResumePercent()) / 100;
   }
   queues_.reserve(numDestinations);
   for (int i = 0; i < numDestinations; ++i) {
@@ -190,19 +191,25 @@ bool UcxCpuRowOutputQueue::initialize(
     std::shared_ptr<exec::Task> task,
     uint32_t numDestinations,
     uint32_t numDrivers,
-    core::PartitionedOutputNode::Kind kind) {
+    core::PartitionedOutputNode::Kind kind,
+    bool& alreadyConsumed) {
   std::lock_guard<std::mutex> l(mutex_);
   if (task_) {
     return false;
   }
+  const auto resumePct = cpuResumePercent();
   kind_ = kind;
   numDrivers_ = numDrivers;
   task_ = task;
   maxSize_ = task_->queryCtx()->queryConfig().maxOutputBufferSize();
-  continueSize_ = (maxSize_ * kContinuePct) / 100;
+  continueSize_ = (maxSize_ * resumePct) / 100;
   if (numDestinations > queues_.size()) {
     addOutputBuffersLocked(numDestinations);
   }
+  // A consumer can delete the last placeholder before we know the real
+  // fan-out. Test only after growth, under the same lock as deleteResults.
+  alreadyConsumed = kind == core::PartitionedOutputNode::Kind::kPartitioned &&
+      !queues_.empty() && isFinishedLocked();
   // Release-store: paired with isInitialized()'s acquire-load so
   // lock-free readers see a fully-populated queue.
   initialized_.store(true, std::memory_order_release);
@@ -408,7 +415,8 @@ void UcxCpuRowOutputQueue::getData(
 }
 
 std::shared_ptr<UcxCpuRowPayload> UcxCpuRowOutputQueue::tryGetData(
-    int destination) {
+    int destination,
+    int64_t maxBytes) {
   std::shared_ptr<UcxCpuRowPayload> data;
   std::vector<ContinuePromise> promises;
   {
@@ -420,7 +428,7 @@ std::shared_ptr<UcxCpuRowPayload> UcxCpuRowOutputQueue::tryGetData(
     if (!queue) {
       return nullptr;
     }
-    data = queue->tryDequeueLocked();
+    data = queue->tryDequeueLocked(maxBytes);
     if (data) {
       updateStatsWithFreedLocked(data->numBytes, 1L, promises);
     }
@@ -597,7 +605,7 @@ void UcxCpuRowOutputQueue::updateOutputBuffers(
     int numBuffers,
     bool noMoreBuffers) {
   using Kind = core::PartitionedOutputNode::Kind;
-  bool isFinished{false};
+  std::shared_ptr<exec::Task> consumed;
   {
     std::lock_guard<std::mutex> l(mutex_);
     VELOX_CHECK_GE(numBuffers, 0);
@@ -620,16 +628,18 @@ void UcxCpuRowOutputQueue::updateOutputBuffers(
 
     noMoreQueues_ = true;
     dataToBroadcast_.clear();
-    isFinished = isFinishedLocked();
+    if (isFinishedLocked()) {
+      consumed = task_;
+    }
   }
 
-  if (isFinished && task_) {
-    task_->setAllOutputConsumed();
+  if (consumed) {
+    consumed->setAllOutputConsumed();
   }
 }
 
 void UcxCpuRowOutputQueue::deleteResults(int destination) {
-  bool isFinished;
+  std::shared_ptr<exec::Task> consumed;
   UcxCpuRowDataAvailable dataAvailable;
   std::vector<ContinuePromise> promises;
   {
@@ -651,7 +661,10 @@ void UcxCpuRowOutputQueue::deleteResults(int destination) {
     }
     finishedBufferStats_[destination] = queue->stats().toOutputBufferStats();
     queues_[destination] = nullptr;
-    isFinished = isFinishedLocked();
+    const bool isFinished = isFinishedLocked();
+    if (isFinished) {
+      consumed = task_;
+    }
     updateStatsWithFreedLocked(bytes, payloads, promises);
     if (isFinished && kind_ == core::PartitionedOutputNode::Kind::kArbitrary) {
       clearArbitraryBufferLocked(promises);
@@ -663,8 +676,8 @@ void UcxCpuRowOutputQueue::deleteResults(int destination) {
     promise.setValue();
   }
 
-  if (isFinished && task_) {
-    task_->setAllOutputConsumed();
+  if (consumed) {
+    consumed->setAllOutputConsumed();
   }
 }
 

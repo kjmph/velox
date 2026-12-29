@@ -2258,7 +2258,7 @@ TEST_P(HashJoinTest, bloomFilterLocalProbe) {
       },
   };
 
-  constexpr auto numRows = 10'000 + VectorHasher::kMaxDistinct;
+  constexpr auto numRows = 10'000 + VectorHasher::kMaxBigintJoinDistinct;
   auto probe =
       makeNamedRowVector("t_k0", makeFlatVector<int64_t>(numRows, [](auto row) {
                            return row * 1'000 + 1;
@@ -2421,7 +2421,7 @@ TEST_P(HashJoinTest, bypassBloomFilterLocalProbe) {
   };
 
   constexpr int32_t kSampleRows = 100;
-  constexpr auto numRows = 10'000 + VectorHasher::kMaxDistinct;
+  constexpr auto numRows = 10'000 + VectorHasher::kMaxBigintJoinDistinct;
   auto sampleProbe = makeNamedRowVector(
       "t_k0", makeFlatVector<int64_t>(kSampleRows, [](auto row) {
         return row * 1'000;
@@ -2483,7 +2483,7 @@ TEST_P(HashJoinTest, bypassBloomFilterLocalProbe) {
 }
 
 TEST_P(HashJoinTest, bypassBloomFilterLocalProbeWithoutSampling) {
-  constexpr auto numRows = 10'000 + VectorHasher::kMaxDistinct;
+  constexpr auto numRows = 10'000 + VectorHasher::kMaxBigintJoinDistinct;
   auto probe = makeNamedRowVector(
       "t_k0",
       makeFlatVector<int64_t>(numRows, [](auto row) { return row * 1'000; }));

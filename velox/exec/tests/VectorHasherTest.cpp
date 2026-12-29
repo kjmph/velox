@@ -53,6 +53,18 @@ class VectorHasherTest : public testing::Test,
     return oddRows;
   }
 
+  void addBigintKeys(VectorHasher& hasher, int64_t start, vector_size_t size) {
+    // Include a duplicate and a null. Neither should consume a distinct ID.
+    auto values = makeFlatVector<int64_t>(
+        size + 2,
+        [=](auto row) { return start + row % size; },
+        [=](auto row) { return row == size + 1; });
+    SelectivityVector rows(values->size());
+    raw_vector<uint64_t> hashes(rows.size());
+    hasher.decode(*values, rows);
+    hasher.computeValueIds(rows, hashes);
+  }
+
   template <typename T>
   void testComputeValueIds(bool withNulls) {
     vector_size_t size = 1'111;
@@ -479,6 +491,57 @@ TEST_F(VectorHasherTest, stringDistinctOverflow) {
       hasher->computeValueIds(rows, hashes);
     }
   }
+}
+
+TEST_F(VectorHasherTest, bigintJoinDistinctLimit) {
+  auto checkLimit = [&](std::unique_ptr<VectorHasher> hasher, int32_t limit) {
+    addBigintKeys(*hasher, 0, limit);
+    EXPECT_EQ(hasher->numUniqueValues(), static_cast<size_t>(limit));
+    EXPECT_NE(hasher->getFilter(false), nullptr);
+    // Start a new batch at the limit. A repeat must not trigger overflow.
+    addBigintKeys(*hasher, limit - 1, 1);
+    EXPECT_FALSE(hasher->supportsBloomFilter());
+    addBigintKeys(*hasher, limit, 1);
+    EXPECT_EQ(hasher->getFilter(false), nullptr);
+    EXPECT_TRUE(hasher->supportsBloomFilter());
+    addBigintKeys(*hasher, limit + 1, 1);
+    EXPECT_EQ(hasher->numUniqueValues(), 0);
+  };
+
+  checkLimit(VectorHasher::createForJoin(BIGINT(), 0, 1, 1'000'000), 250'000);
+  checkLimit(VectorHasher::createForJoin(BIGINT(), 0, 1, 150'000), 150'000);
+  checkLimit(VectorHasher::createForJoin(BIGINT(), 0, 2, 1'000'000), 100'000);
+  checkLimit(VectorHasher::create(BIGINT(), 0), 100'000);
+}
+
+TEST_F(VectorHasherTest, bigintJoinDistinctSkew) {
+  constexpr int32_t kKeys = 199'303;
+  for (int32_t split : {99'999, 100'001, 190'000}) {
+    SCOPED_TRACE(split);
+    auto left = VectorHasher::createForJoin(BIGINT(), 0, 1, 1'000'000);
+    auto right = VectorHasher::createForJoin(BIGINT(), 0, 1, 1'000'000);
+    addBigintKeys(*left, 0, split);
+    addBigintKeys(*right, split, kKeys - split);
+    right->merge(*left, 1'000'000);
+    EXPECT_EQ(right->numUniqueValues(), static_cast<size_t>(kKeys));
+    auto filter = right->getFilter(false);
+    ASSERT_NE(filter, nullptr);
+    EXPECT_TRUE(filter->testInt64(0));
+    EXPECT_TRUE(filter->testInt64(kKeys - 1));
+    EXPECT_FALSE(filter->testInt64(kKeys));
+  }
+
+  // The limit on the merged set still applies even if both drivers fit.
+  auto left = VectorHasher::createForJoin(BIGINT(), 0, 1, 150'000);
+  auto right = VectorHasher::createForJoin(BIGINT(), 0, 1, 150'000);
+  addBigintKeys(*left, 0, 100'001);
+  addBigintKeys(*right, 100'001, 49'999);
+  left->merge(*right, 150'000);
+  EXPECT_NE(left->getFilter(false), nullptr);
+  auto extra = VectorHasher::createForJoin(BIGINT(), 0, 1, 150'000);
+  addBigintKeys(*extra, 150'000, 1);
+  left->merge(*extra, 150'000);
+  EXPECT_EQ(left->getFilter(false), nullptr);
 }
 
 TEST_F(VectorHasherTest, integerIds) {

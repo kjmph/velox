@@ -176,7 +176,8 @@ TEST_F(DynamicFilterPushdownTest, rowIndexColumn) {
 // narrow key there pushes no filter.
 TEST_F(DynamicFilterPushdownTest, bloomFilter) {
   constexpr int64_t kStep = 1'000'000'000'000;
-  const vector_size_t numBuildRows = 10'001 + VectorHasher::kMaxDistinct;
+  const vector_size_t numBuildRows =
+      10'001 + VectorHasher::kMaxBigintJoinDistinct;
   // Both wide build keys hold the same values, as do both wide probe keys.
   // Probe row 2 * i matches build row i on all three keys.
   const auto buildKey = makeFlatVector<int64_t>(
@@ -374,7 +375,7 @@ TEST_F(DynamicFilterPushdownTest, replaceProbeWithFilter) {
 // (few keys) and a bloom filter (more keys than an exact filter holds).
 TEST_F(DynamicFilterPushdownTest, nullAsValue) {
   for (const vector_size_t numRows :
-       {1'000, 10'001 + VectorHasher::kMaxDistinct}) {
+       {1'000, 10'001 + VectorHasher::kMaxBigintJoinDistinct}) {
     auto probe = makeNamedRowVector(
         "a",
         makeFlatVector<int64_t>(

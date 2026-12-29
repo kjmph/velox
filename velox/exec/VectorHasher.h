@@ -18,6 +18,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 
+#include <algorithm>
 #include <type_traits>
 
 #include <velox/type/Filter.h>
@@ -135,8 +136,9 @@ class VectorHasher {
   // data and 3 of length).
   static constexpr int64_t kMaxRange = ~0UL >> 5;
   static constexpr uint64_t kRangeTooLarge = ~0UL;
-  // Stop counting distinct values after this many and revert to regular hash.
+  // Default bound on distinct values collected during local analysis.
   static constexpr int32_t kMaxDistinct = 100'000;
+  static constexpr int32_t kMaxBigintJoinDistinct = 250'000;
 
   // Indicates reserving kMaxDistinct possible values when supplied as
   // reservePct to enableValueIds().
@@ -178,6 +180,23 @@ class VectorHasher {
   static std::vector<std::unique_ptr<VectorHasher>> createForKeys(
       const RowTypePtr& rowType,
       const std::vector<column_index_t>& keyChannels);
+
+  // One skewed build driver overflowing its set loses the exact filter for
+  // the entire join. Give a single BIGINT key more room without multiplying
+  // the extra memory by the number of keys or increasing the merge limit.
+  static std::unique_ptr<VectorHasher> createForJoin(
+      TypePtr type,
+      column_index_t channel,
+      size_t numKeys,
+      size_t mergeLimit) {
+    auto hasher = create(std::move(type), channel);
+    if (numKeys == 1 && hasher->type_ == BIGINT() &&
+        mergeLimit > kMaxDistinct) {
+      hasher->localDistinctLimit_ =
+          std::min<size_t>(kMaxBigintJoinDistinct, mergeLimit);
+    }
+    return hasher;
+  }
 
   column_index_t channel() const {
     return channel_;
@@ -516,7 +535,7 @@ class VectorHasher {
       UniqueValue unique(normalized);
       unique.setId(uniqueValues_.size() + 1);
       if (uniqueValues_.insert(unique).second) {
-        if (uniqueValues_.size() > kMaxDistinct) {
+        if (uniqueValues_.size() > localDistinctLimit_) {
           setDistinctOverflow();
         }
       }
@@ -578,6 +597,13 @@ class VectorHasher {
       return int64Value - min_ + 1;
     }
 
+    // A new batch tries valueId() before analyzeValue(). At the local
+    // limit let analysis decide whether the first value is a duplicate
+    // or overflows the set. Never repopulate an overflowed analysis set.
+    if (rangeSize_ == 0 &&
+        (distinctOverflow_ || uniqueValues_.size() >= localDistinctLimit_)) {
+      return kUnmappable;
+    }
     UniqueValue unique(value);
     unique.setId(uniqueValues_.size() + 1);
     auto pair = uniqueValues_.insert(unique);
@@ -651,6 +677,7 @@ class VectorHasher {
   void hashValues(const SelectivityVector& rows, bool mix, uint64_t* result);
 
   const column_index_t channel_;
+  uint32_t localDistinctLimit_{kMaxDistinct};
   const TypePtr type_;
   const TypeKind typeKind_;
   const bool typeProvidesCustomComparison_;

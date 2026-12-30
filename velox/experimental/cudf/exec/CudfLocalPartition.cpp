@@ -73,18 +73,18 @@ std::unique_ptr<cudf::column> createKeyNullMask(
     cuda::mr::device_resource_ref mr) {
   VELOX_CHECK(!partitionKeyIndices.empty());
 
-  auto result =
-      cudf::is_null(tableView.column(partitionKeyIndices[0]), stream, mr);
+  auto result = cudf::is_null(
+      tableView.column(partitionKeyIndices[0]), stream, withTempMr(mr));
   for (size_t i = 1; i < partitionKeyIndices.size(); ++i) {
-    auto keyIsNull =
-        cudf::is_null(tableView.column(partitionKeyIndices[i]), stream, mr);
+    auto keyIsNull = cudf::is_null(
+        tableView.column(partitionKeyIndices[i]), stream, withTempMr(mr));
     result = cudf::binary_operation(
         result->view(),
         keyIsNull->view(),
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        mr);
+        withTempMr(mr));
   }
   return result;
 }
@@ -284,7 +284,7 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
           auto nullMask = createKeyNullMask(
               tableView, partitionKeyIndices, stream, get_temp_mr());
           auto replicatedNullRows = cudf::apply_retention_mask(
-              tableView, nullMask->view(), stream, get_temp_mr());
+              tableView, nullMask->view(), stream, tempMrs());
           if (replicatedNullRows->num_rows() > 0) {
             auto nullPartitionResult = cudf::hash_partition(
                 replicatedNullRows->view(),
@@ -293,7 +293,7 @@ void CudfLocalPartition::doAddInput(RowVectorPtr input) {
                 cudf::hash_id::HASH_MURMUR3,
                 cudf::DEFAULT_HASH_SEED,
                 stream,
-                get_temp_mr());
+                tempMrs());
             nativeNullPartitionOffsets = std::move(nullPartitionResult.second);
             replicatedNullRowsOwner =
                 std::shared_ptr<cudf::table>(std::move(replicatedNullRows));

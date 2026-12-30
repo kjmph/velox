@@ -154,10 +154,13 @@ void CudfGroupId::doAddInput(RowVectorPtr input) {
       continue;
     }
     auto nullScalar = cudf::make_default_constructed_scalar(
-        groupingKeyCudfTypes_[key], inputStream_, get_temp_mr());
+        groupingKeyCudfTypes_[key], inputStream_, tempMrs());
     nullColumns.push_back(
         cudf::make_column_from_scalar(
-            *nullScalar, input_->size(), inputStream_, get_output_mr()));
+            *nullScalar,
+            input_->size(),
+            inputStream_,
+            withTempMr(get_output_mr())));
   }
   nullColumns_ = std::make_shared<cudf::table>(std::move(nullColumns));
   groupingSetIndex_ = 0;
@@ -169,8 +172,8 @@ RowVectorPtr CudfGroupId::doGetOutput() {
   }
 
   auto stream = inputStream_;
-  auto outputMr = get_output_mr();
-  auto tempMr = get_temp_mr();
+  auto outputMr = withTempMr(get_output_mr());
+  auto tempMr = tempMrs();
   auto numRows = static_cast<cudf::size_type>(input_->size());
   const auto inputView = input_->getTableView();
   const auto nullColumnsView = nullColumns_->view();

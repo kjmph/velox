@@ -218,7 +218,7 @@ cudf::column_view columnWithType(
   if (view.type() == targetType) {
     return view;
   }
-  converted = cudf::cast(view, targetType, stream, mr);
+  converted = cudf::cast(view, targetType, stream, withTempMr(mr));
   return converted->view();
 }
 
@@ -232,10 +232,12 @@ const cudf::scalar* scalarWithType(
     return &input;
   }
 
-  auto inputColumn = cudf::make_column_from_scalar(input, 1, stream, mr);
+  auto inputColumn =
+      cudf::make_column_from_scalar(input, 1, stream, withTempMr(mr));
   auto convertedColumn =
-      cudf::cast(inputColumn->view(), targetType, stream, mr);
-  converted = cudf::get_element(convertedColumn->view(), 0, stream, mr);
+      cudf::cast(inputColumn->view(), targetType, stream, withTempMr(mr));
+  converted =
+      cudf::get_element(convertedColumn->view(), 0, stream, withTempMr(mr));
   return converted.get();
 }
 
@@ -254,7 +256,7 @@ cudf::column_view widenCompactDecimal(
       input,
       cudf::data_type{cudf::type_id::DECIMAL64, input.type().scale()},
       stream,
-      mr);
+      withTempMr(mr));
   return converted->view();
 }
 
@@ -1453,7 +1455,7 @@ class BinaryFunction : public CudfFunction {
               lhsView,
               cudf::data_type{workingType.id(), lhsView.type().scale()},
               stream,
-              mr);
+              withTempMr(mr));
           lhsView = lhsCast->view();
         }
         if (rhsView.type().id() != workingType.id()) {
@@ -1461,7 +1463,7 @@ class BinaryFunction : public CudfFunction {
               rhsView,
               cudf::data_type{workingType.id(), rhsView.type().scale()},
               stream,
-              mr);
+              withTempMr(mr));
           rhsView = rhsCast->view();
         }
         auto lhsScale = -lhsView.type().scale();
@@ -1902,7 +1904,12 @@ class BetweenFunction : public CudfFunction {
       auto const max = columnWithType(
           inputColumns[nextInput++], operandType_, maxColumn, stream, mr);
       leResultColumn = cudf::binary_operation(
-          value, max, cudf::binary_operator::LESS_EQUAL, kBoolType, stream, mr);
+          value,
+          max,
+          cudf::binary_operator::LESS_EQUAL,
+          kBoolType,
+          stream,
+          withTempMr(mr));
     }
     return cudf::binary_operation(
         geResultColumn->view(),
@@ -2081,7 +2088,8 @@ class SwitchFunction : public CudfFunction {
     std::unique_ptr<cudf::scalar> nullElse;
     const auto* rightInput = right_.get();
     if (!hasElseClause_) {
-      nullElse = cudf::make_default_constructed_scalar(resultType_, stream, mr);
+      nullElse = cudf::make_default_constructed_scalar(
+          resultType_, stream, withTempMr(mr));
       rightInput = nullElse.get();
     }
     if (left_ == nullptr && rightInput == nullptr) {
@@ -2089,26 +2097,28 @@ class SwitchFunction : public CudfFunction {
           columnWithType(inputColumns[1], resultType_, leftColumn, stream, mr);
       auto const right =
           columnWithType(inputColumns[2], resultType_, rightColumn, stream, mr);
-      return cudf::copy_if_else(left, right, condition, stream, mr);
+      return cudf::copy_if_else(left, right, condition, stream, withTempMr(mr));
     } else if (left_ == nullptr) {
       auto const left =
           columnWithType(inputColumns[1], resultType_, leftColumn, stream, mr);
       auto const* right =
           scalarWithType(*rightInput, resultType_, rightScalar, stream, mr);
-      return cudf::copy_if_else(left, *right, condition, stream, mr);
+      return cudf::copy_if_else(
+          left, *right, condition, stream, withTempMr(mr));
     } else if (rightInput == nullptr) {
       auto const* left =
           scalarWithType(*left_, resultType_, leftScalar, stream, mr);
       auto const right =
           columnWithType(inputColumns[1], resultType_, rightColumn, stream, mr);
-      return cudf::copy_if_else(*left, right, condition, stream, mr);
+      return cudf::copy_if_else(
+          *left, right, condition, stream, withTempMr(mr));
     }
 
     auto const* left =
         scalarWithType(*left_, resultType_, leftScalar, stream, mr);
     auto const* right =
         scalarWithType(*rightInput, resultType_, rightScalar, stream, mr);
-    return cudf::copy_if_else(*left, *right, condition, stream, mr);
+    return cudf::copy_if_else(*left, *right, condition, stream, withTempMr(mr));
   }
 
  private:
@@ -2156,7 +2166,8 @@ class CoalesceFunction : public CudfFunction {
       std::unique_ptr<cudf::scalar> convertedLiteral;
       auto const* literal = scalarWithType(
           *literalScalar_, resultType_, convertedLiteral, stream, mr);
-      return cudf::make_column_from_scalar(*literal, size, stream, mr);
+      return cudf::make_column_from_scalar(
+          *literal, size, stream, withTempMr(mr));
     }
 
     VELOX_CHECK(
@@ -2182,14 +2193,16 @@ class CoalesceFunction : public CudfFunction {
       std::unique_ptr<cudf::column> convertedColumn;
       auto const column = columnWithType(
           inputColumns[i], resultType_, convertedColumn, stream, mr);
-      result = cudf::replace_nulls(asView(result), column, stream, mr);
+      result =
+          cudf::replace_nulls(asView(result), column, stream, withTempMr(mr));
     }
 
     if (literalScalar_ && asView(result).has_nulls()) {
       std::unique_ptr<cudf::scalar> convertedLiteral;
       auto const* literal = scalarWithType(
           *literalScalar_, resultType_, convertedLiteral, stream, mr);
-      result = cudf::replace_nulls(asView(result), *literal, stream, mr);
+      result =
+          cudf::replace_nulls(asView(result), *literal, stream, withTempMr(mr));
     }
 
     return result;

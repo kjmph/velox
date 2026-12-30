@@ -86,7 +86,8 @@ std::unique_ptr<cudf::column> takeGroupbyResultColumn(
   auto& result = results[ref.requestIndex].results[ref.resultIndex];
   VELOX_CHECK_NOT_NULL(result);
   if (ref.shared != nullptr && *ref.shared) {
-    return std::make_unique<cudf::column>(result->view(), stream, mr);
+    return std::make_unique<cudf::column>(
+        result->view(), stream, withTempMr(mr));
   }
   return std::move(result);
 }

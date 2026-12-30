@@ -245,7 +245,8 @@ std::unique_ptr<cudf::table> buildMinMaxSummaryTable(
   requests[0].aggregations.push_back(
       cudf::make_max_aggregation<cudf::groupby_aggregation>());
 
-  auto [summaryKeys, results] = groupByOwner.aggregate(requests, stream, mr);
+  auto [summaryKeys, results] =
+      groupByOwner.aggregate(requests, stream, withTempMr(mr));
   VELOX_CHECK_EQ(results.size(), 1);
   VELOX_CHECK_EQ(results[0].results.size(), 2);
 
@@ -275,7 +276,8 @@ std::unique_ptr<cudf::table> compactMinMaxSummaryTable(
   requests[1].aggregations.push_back(
       cudf::make_max_aggregation<cudf::groupby_aggregation>());
 
-  auto [summaryKeys, results] = groupByOwner.aggregate(requests, stream, mr);
+  auto [summaryKeys, results] =
+      groupByOwner.aggregate(requests, stream, withTempMr(mr));
   VELOX_CHECK_EQ(results.size(), 2);
   VELOX_CHECK_EQ(results[0].results.size(), 1);
   VELOX_CHECK_EQ(results[1].results.size(), 1);
@@ -533,7 +535,7 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
               cudf::null_equality::UNEQUAL,
               0.5,
               stream,
-              get_temp_mr()));
+              tempMrs()));
       VELOX_CHECK_NOT_NULL(distinctHashObjects.back());
     } else if (preferProbeUniqueInnerJoin) {
       hashObjects.push_back(nullptr);
@@ -541,10 +543,7 @@ void CudfHashJoinBuild::buildAndPublish(std::vector<CudfVectorPtr> inputs) {
     } else if (buildHashJoin) {
       hashObjects.push_back(
           std::make_shared<cudf::hash_join>(
-              buildKeyView,
-              cudf::null_equality::UNEQUAL,
-              stream,
-              get_temp_mr()));
+              buildKeyView, cudf::null_equality::UNEQUAL, stream, tempMrs()));
       distinctHashObjects.push_back(nullptr);
       VELOX_CHECK_NOT_NULL(hashObjects.back());
     } else {
@@ -893,7 +892,9 @@ CudfHashJoinProbe::unfilteredOutputWithIdentityLeft(
 
   for (const auto& projection : outputLayout_.probeProjections()) {
     joinedCols[projection.outputChannel] = std::make_unique<cudf::column>(
-        leftTableView.column(projection.inputChannel), stream, get_output_mr());
+        leftTableView.column(projection.inputChannel),
+        stream,
+        withTempMr(get_output_mr()));
   }
 
   auto rightInput = rightTableView.select(outputLayout_.buildColumnIndices());
@@ -1550,10 +1551,10 @@ CudfHashJoinProbe::leftSemiProjectMinMaxJoin(
   auto& rightTables = state.tables;
   auto numProbeRows = leftTableView.num_rows();
 
-  auto falseScalar =
-      cudf::numeric_scalar<bool>(false, true, stream, get_output_mr());
+  auto falseScalar = cudf::numeric_scalar<bool>(
+      false, true, stream, withTempMr(get_output_mr()));
   auto matchCol = cudf::make_column_from_scalar(
-      falseScalar, numProbeRows, stream, get_output_mr());
+      falseScalar, numProbeRows, stream, withTempMr(get_output_mr()));
 
   auto const leftKeyView = leftTableView.select(leftKeyIndices_);
   auto const& leftValue =
@@ -1599,30 +1600,30 @@ CudfHashJoinProbe::leftSemiProjectMinMaxJoin(
         cudf::binary_operator::NOT_EQUAL,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        get_temp_mr());
+        tempMrs());
     auto maxDiffers = cudf::binary_operation(
         leftValue,
         gatheredMaxColumns[0]->view(),
         cudf::binary_operator::NOT_EQUAL,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        get_temp_mr());
+        tempMrs());
     auto batchMatchNullable = cudf::binary_operation(
         minDiffers->view(),
         maxDiffers->view(),
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        get_temp_mr());
+        tempMrs());
     auto batchMatch = cudf::replace_nulls(
-        batchMatchNullable->view(), falseScalar, stream, get_temp_mr());
+        batchMatchNullable->view(), falseScalar, stream, tempMrs());
     auto updatedMatch = cudf::binary_operation(
         matchCol->view(),
         batchMatch->view(),
         cudf::binary_operator::BITWISE_OR,
         cudf::data_type{cudf::type_id::BOOL8},
         stream,
-        get_output_mr());
+        withTempMr(get_output_mr()));
 
     matchCol = std::move(updatedMatch);
   }
@@ -1632,7 +1633,9 @@ CudfHashJoinProbe::leftSemiProjectMinMaxJoin(
 
   for (const auto& projection : outputLayout_.probeProjections()) {
     outputCols[projection.outputChannel] = std::make_unique<cudf::column>(
-        leftTableView.column(projection.inputChannel), stream, get_output_mr());
+        leftTableView.column(projection.inputChannel),
+        stream,
+        withTempMr(get_output_mr()));
   }
   outputCols.back() = std::move(matchCol);
 

@@ -1346,7 +1346,7 @@ RowVectorPtr CudfWindow::doGetOutput() {
       const bool isDecimalSum = baseName == "sum" &&
           func.functionCall->inputs()[0]->type()->isDecimal();
       if (isDecimalAverage || isDecimalSum) {
-        inputCol = castDecimal64InputToDecimal128(
+        inputCol = castDecimalInputToDecimal128(
             inputCol, widenedDecimalInputOwners[funcIndex], stream_);
       }
       const bool isFullPartition =

@@ -93,28 +93,29 @@ RowVectorPtr CudfGroupedScalarFilter::doGetOutput() {
 
   auto const tableView = table->view();
   cudf::numeric_scalar<int64_t> scalarGroupId(
-      planNode_->scalarGroupId(), true, stream, get_temp_mr());
+      planNode_->scalarGroupId(), true, stream, tempMrs());
   auto scalarMask = cudf::binary_operation(
       tableView.column(groupIdChannel_),
       scalarGroupId,
       cudf::binary_operator::EQUAL,
       cudf::data_type(cudf::type_id::BOOL8),
       stream,
-      get_temp_mr());
+      tempMrs());
 
   auto scalarRows = cudf::apply_retention_mask(
-      tableView, scalarMask->view(), stream, get_temp_mr());
+      tableView, scalarMask->view(), stream, tempMrs());
   if (scalarRows->num_rows() == 0) {
     finished_ = true;
     return nullptr;
   }
 
-  auto scalarOneRow = cudf::slice(scalarRows->view(), {0, 1}, stream);
+  auto scalarOneRow =
+      cudf::slice(scalarRows->view(), {0, 1}, stream, tempMrs());
   VELOX_CHECK(scalarOneRow.size() == 1);
   std::vector<cudf::column_view> scalarColumns{
       scalarOneRow[0].column(scalarValueChannel_)};
   auto repeatedScalar = cudf::repeat(
-      cudf::table_view(scalarColumns), inputRows, stream, get_temp_mr());
+      cudf::table_view(scalarColumns), inputRows, stream, tempMrs());
 
   std::vector<cudf::column_view> augmentedViews;
   augmentedViews.reserve(tableView.num_columns() + 1);
@@ -126,7 +127,7 @@ RowVectorPtr CudfGroupedScalarFilter::doGetOutput() {
   auto filterColumn =
       filterEvaluator_->eval(augmentedViews, stream, get_temp_mr(), true);
   auto filteredTable = cudf::apply_retention_mask(
-      tableView, asView(filterColumn), stream, get_output_mr());
+      tableView, asView(filterColumn), stream, withTempMr(get_output_mr()));
 
   finished_ = true;
   if (filteredTable->num_rows() == 0) {
